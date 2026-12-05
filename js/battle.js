@@ -57,8 +57,9 @@ export function startBattle(root, cfg) {
   const usedQ = new Set();
   let turn = 0, turnNo = 0, timer = null, remain = 0, over = false, busy = false, attackUsed = false, destroyed = false;
   let qState = null;          // 目前開啟的題目
-  let resolving = false, endQueued = false;
+  let resolving = false, endQueued = false, revealing = false;
   const logLines = [];
+  const history = [];         // 本場所有作答（回合結束公布、賽後回顧用）
 
   const P = [mkPlayer(cfg.p1, false), mkPlayer(cfg.p2, cfg.mode === 'ai')];
   P.forEach(p => { p.handLimit = S.handSize; refill(p); });
@@ -171,13 +172,13 @@ export function startBattle(root, cfg) {
     top.innerHTML = panelHTML(o, true);
     bot.innerHTML = panelHTML(m, false);
     const me = P[m];
-    const myTurn = turn === m && humanTurn() && !over;
+    const myTurn = turn === m && humanTurn() && !over && !revealing;
     $('.hand').innerHTML = me.hand.map((c, i) => cardHTML(c, { idx: i, disabled: !myTurn || (c.type === 'atk' && attackUsed) })).join('');
     $('.hand').classList.toggle('waiting', !myTurn);
     $('.end-turn').disabled = !myTurn || busy;
     $('.turn-no').textContent = `第 ${turnNo} 回合`;
     $('.turn-who').textContent = over ? '對戰結束' : `${P[turn].name} 行動中`;
-    $('.hint').innerHTML = !myTurn ? (P[turn].ai ? '對手行動中…' : '')
+    $('.hint').innerHTML = revealing ? '📖 公布本回合答案中…' : !myTurn ? (P[turn].ai ? '對手行動中…' : '')
       : attackUsed ? '已出攻擊牌，可繼續出防禦／技能牌，或按「回合結束」'
         : '點卡牌作答：每回合可出 <b>1 張攻擊牌</b>，防禦／技能牌不限';
     $('.blog').innerHTML = logLines.slice(-7).reverse().map(l => `<li class="${l.cls || ''}">${l.html}</li>`).join('');
@@ -241,18 +242,64 @@ export function startBattle(root, cfg) {
     if (p.ai) setTimeout(aiTurn, 1500);
   }
 
-  function endTurn() {
-    if (over || destroyed) return;
+  async function endTurn() {
+    if (over || destroyed || revealing) return;
     clearInterval(timer);
     closeQuestion();
     const cur = P[turn], opp = P[1 - turn];
+    // 回合結束：公布本回合所有題目的答案
+    const items = history.filter(h => h.turnNo === turnNo);
+    const secs = Number(S.revealSeconds) || 0;
+    if (items.length && secs > 0) {
+      revealing = true; busy = true; refresh();
+      await showReveal(cur, items, secs);
+      revealing = false; busy = false;
+      if (over || destroyed) return;
+    }
     if (!attackUsed) blog(`${esc(cur.name)} 本回合沒有出攻擊牌`, 'dim');
     opp.defStar = 0;            // 對手的防禦卡只擋這一回合的攻擊
     cur.cur = { atkBuff: 0 };
     turn = 1 - turn;
     startTurn();
   }
-  function humanEnd() { if (!humanTurn() || busy || over) return; endTurn(); }
+  function humanEnd() { if (!humanTurn() || busy || over || revealing) return; endTurn(); }
+
+  // ── 題目回顧（回合結束公布＋賽後回顧共用）──
+  function reviewItemHTML(h, n) {
+    const q = h.q, ok = !h.timeout && h.chosen === q.answer;
+    const status = h.timeout ? '<span class="rv-st to">⏰ 未作答</span>' : ok ? '<span class="rv-st ok">✔ 答對</span>' : '<span class="rv-st ng">✘ 答錯</span>';
+    const kind = h.type === 'skl' ? `${SKILLS[h.skill].icon} ${SKILLS[h.skill].name}` : TYPE[h.type].name;
+    return `<li class="rv-item ${h.timeout ? 'rv-to' : ok ? 'rv-ok' : 'rv-ng'}">
+      <div class="rv-head"><span class="rv-n">${n}</span><span class="rv-kind t-${h.type}">${TYPE[h.type].ch}</span><span class="rv-meta">${kind}・${'★'.repeat(h.star)}・第 ${h.turnNo} 回合</span>${status}</div>
+      <div class="rv-q">${esc(q.text)}</div>
+      <ul class="rv-opts">${q.options.map((o, k) => `<li class="${k === q.answer ? 'right' : ''}${k === h.chosen && k !== q.answer ? ' wrong' : ''}"><b>${'ABCD'[k]}</b><span>${esc(o)}</span>${k === q.answer ? '<em>正確答案</em>' : ''}${k === h.chosen ? `<em class="mine">${h.ai ? '對手選' : '你選'}</em>` : ''}</li>`).join('')}</ul>
+      ${q.explain ? `<div class="rv-ex">💡 ${esc(q.explain)}</div>` : ''}
+    </li>`;
+  }
+
+  function showReveal(p, items, secs) {
+    return new Promise(res => {
+      const layer = $('.qlayer');
+      const ok = items.filter(h => !h.timeout && h.chosen === h.q.answer).length;
+      layer.innerHTML = `
+        <div class="reveal">
+          <div class="rvl-top">
+            <div><div class="rvl-title">📖 第 ${turnNo} 回合・答案公布</div><div class="rvl-sub">${esc(p.name)} 本回合答對 <b>${ok}</b> / ${items.length} 題</div></div>
+            <div class="rvl-count"><b>${secs}</b><span>秒</span></div>
+          </div>
+          <div class="rvl-bar"><i style="animation-duration:${secs}s"></i></div>
+          <ol class="rv-list">${items.map((h, k) => reviewItemHTML(h, k + 1)).join('')}</ol>
+        </div>`;
+      layer.classList.add('open');
+      const t0 = Date.now(), cnt = layer.querySelector('.rvl-count b');
+      const iv = setInterval(() => {
+        if (destroyed) { clearInterval(iv); return res(); }
+        const left = Math.ceil(secs - (Date.now() - t0) / 1000);
+        if (cnt) cnt.textContent = Math.max(0, left);
+        if (left <= 0) { clearInterval(iv); closeQuestion(); res(); }
+      }, 200);
+    });
+  }
 
   // ── 出牌 ──
   function onCardClick(i, el) {
@@ -320,6 +367,7 @@ export function startBattle(root, cfg) {
 
   function recordAnswer(p, c, chosen, ms, timeout) {
     p.answered++; if (chosen === c.q.answer) p.correct++;
+    history.push({ pi: P.indexOf(p), ai: p.ai, turnNo, type: c.type, star: c.star, skill: c.skill, q: c.q, chosen, timeout: !!timeout });
     if (p.ai) return;  // 電腦代打不記錄
     D.addLog('answer', p.user, {
       battleId, roomId: cfg.room.id, roomName: cfg.room.name, bankId: cfg.bank.id,
@@ -428,11 +476,37 @@ export function startBattle(root, cfg) {
             <div><b>${human.correct}</b><span>答對</span></div>
             <div><b>${human.dmgDealt}</b><span>總傷害</span></div>
           </div>
+          <button class="btn review-btn" data-r="review">📖 查看本場題目與答案</button>
           <div class="r-btns"><button class="btn primary" data-r="again">再戰一場</button><button class="btn ghost" data-r="back">返回教室</button></div>
         </div>`;
       $('.qlayer').classList.add('open');
-      $('.qlayer [data-r="again"]').onclick = () => cfg.onRematch?.();
-      $('.qlayer [data-r="back"]').onclick = () => cfg.onExit?.();
+      const resultHTML = $('.qlayer').innerHTML;
+      const bindResult = () => {
+        $('.qlayer [data-r="again"]').onclick = () => cfg.onRematch?.();
+        $('.qlayer [data-r="back"]').onclick = () => cfg.onExit?.();
+        $('.qlayer [data-r="review"]').onclick = () => showReview(cfg.mode === 'ai' ? 0 : winner, 'all');
+      };
+      const showReview = (pi, filter) => {
+        const mine = history.filter(h => h.pi === pi);
+        const isOk = h => !h.timeout && h.chosen === h.q.answer;
+        const list = mine.filter(h => filter === 'all' || (filter === 'ok' ? isOk(h) : !isOk(h)));
+        const nOk = mine.filter(isOk).length;
+        $('.qlayer').innerHTML = `
+          <div class="review">
+            <div class="rvw-top">
+              <div class="rvl-title">📖 本場題目回顧</div>
+              <button class="btn ghost sm" data-r="close">← 返回結算</button>
+            </div>
+            ${cfg.mode === 'ai' ? '' : `<div class="rvw-tabs pl-tabs">${P.map((p, i) => `<button class="tab ${i === pi ? 'on' : ''}" data-pi="${i}">${esc(p.name)}</button>`).join('')}</div>`}
+            <div class="rvw-sum">${esc(P[pi].name)} 共作答 <b>${mine.length}</b> 題，答對 <b class="ok">${nOk}</b> 題，答錯 <b class="ng">${mine.length - nOk}</b> 題${mine.length ? `，正確率 <b>${Math.round(nOk / mine.length * 100)}%</b>` : ''}</div>
+            <div class="rvw-tabs">${[['all', '全部'], ['ok', '答對'], ['ng', '答錯']].map(([k, t]) => `<button class="tab ${k === filter ? 'on' : ''}" data-f="${k}">${t}</button>`).join('')}</div>
+            ${list.length ? `<ol class="rv-list">${list.map(h => reviewItemHTML(h, mine.indexOf(h) + 1)).join('')}</ol>` : '<p class="empty">這裡沒有題目。</p>'}
+          </div>`;
+        $('.qlayer [data-r="close"]').onclick = () => { $('.qlayer').innerHTML = resultHTML; bindResult(); };
+        $('.qlayer').querySelectorAll('[data-f]').forEach(b => b.onclick = () => showReview(pi, b.dataset.f));
+        $('.qlayer').querySelectorAll('[data-pi]').forEach(b => b.onclick = () => showReview(Number(b.dataset.pi), filter));
+      };
+      bindResult();
       if (win) confetti();
     }, 900);
     void l;

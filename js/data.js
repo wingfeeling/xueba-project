@@ -11,8 +11,9 @@ export const DEFAULT_SETTINGS = {
   defMul: 0.5,      // 防禦力 = 數學 × defMul
   handSize: 7,      // 預設手牌
   handMin: 3,       // 技能影響後的手牌下限
-  handMax: 9,       // 技能影響後的手牌上限
+  handMax: 10,      // 技能影響後的手牌上限
   turnSeconds: 60,  // 每回合秒數
+  revealSeconds: 5, // 回合結束後看答案的秒數
 };
 
 let db = null;
@@ -30,6 +31,11 @@ export function getDB() {
   try { db = JSON.parse(localStorage.getItem(KEY)); } catch (e) { db = null; }
   if (!db || !db.version) { db = seedDB(); save(); }
   db.settings = { ...DEFAULT_SETTINGS, ...(db.settings || {}) };
+  // v2：手牌上限由 9 改為 10，並新增「回合結束看答案秒數」
+  if (!db.settingsRev || db.settingsRev < 2) {
+    if (db.settings.handMax === 9) db.settings.handMax = 10;
+    db.settingsRev = 2; save();
+  }
   return db;
 }
 

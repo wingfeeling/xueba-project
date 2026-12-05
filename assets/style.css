@@ -371,6 +371,44 @@ body[data-view="battle"] #topbar { display: none; }
 @keyframes confetti { to { transform: translate(var(--dx), 110vh) rotate(720deg); } }
 
 /* responsive */
+/* ── 回合結束答案公布＋賽後回顧 ── */
+.reveal, .review { width: min(760px, 100%); max-height: calc(100vh - 2em); max-height: calc(100dvh - 2em); overflow-y: auto; padding: 1.3em 1.4em; border-radius: 20px; background: #17113d; border: 2px solid var(--gold); box-shadow: 0 0 60px rgba(255, 210, 63, .3), 0 30px 80px #000; animation: pop .35s cubic-bezier(.3,1.6,.6,1); text-align: left; }
+.rvl-top, .rvw-top { display: flex; align-items: center; justify-content: space-between; gap: 1em; }
+.rvl-title { font-weight: 900; font-size: 1.25rem; color: var(--gold); }
+.rvl-sub { color: var(--dim); margin-top: .2em; } .rvl-sub b { color: var(--text); }
+.rvl-count { width: 58px; height: 58px; flex: 0 0 auto; border-radius: 50%; display: grid; place-items: center; align-content: center; background: radial-gradient(circle, #3b2f80, #1b1450); border: 2px solid var(--gold); }
+.rvl-count b { font: 1.5rem/1 var(--disp); color: var(--gold); } .rvl-count span { font-size: .65rem; color: var(--dim); }
+.rvl-bar { height: 6px; border-radius: 6px; background: rgba(255,255,255,.1); margin: .9em 0 1em; overflow: hidden; }
+.rvl-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--gold2), var(--gold)); transform-origin: left; animation: rvbar linear forwards; }
+@keyframes rvbar { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+.rv-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .8em; }
+.rv-item { padding: .9em 1em; border-radius: 14px; background: rgba(255,255,255,.04); border: 1px solid var(--line); border-left: 5px solid var(--ok); color: var(--text); }
+.rv-item.rv-ng { border-left-color: var(--ng); } .rv-item.rv-to { border-left-color: #888; }
+.rv-head { display: flex; align-items: center; gap: .5em; flex-wrap: wrap; font-size: .85rem; }
+.rv-n { font-family: var(--disp); color: var(--dim); min-width: 1.4em; }
+.rv-kind { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 7px; font-weight: 900; background: var(--atk); }
+.rv-kind.t-def { background: var(--def2); } .rv-kind.t-skl { background: var(--skl2); }
+.rv-meta { color: var(--dim); }
+.rv-st { margin-left: auto; font-weight: 900; padding: .15em .6em; border-radius: 999px; }
+.rv-st.ok { color: #003314; background: var(--ok); } .rv-st.ng { color: #fff; background: var(--ng); } .rv-st.to { color: #fff; background: #666; }
+.rv-q { font-weight: 700; margin: .55em 0 .6em; line-height: 1.55; }
+.rv-opts { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: .4em; }
+.rv-opts li { display: flex; align-items: center; gap: .5em; flex-wrap: wrap; padding: .45em .6em; border-radius: 10px; border: 1px solid var(--line); font-size: .92rem; }
+.rv-opts li b { width: 22px; height: 22px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 6px; background: rgba(255,255,255,.12); font-family: var(--disp); font-size: .8rem; }
+.rv-opts li.right { border-color: var(--ok); background: rgba(100, 245, 141, .14); } .rv-opts li.right b { background: var(--ok); color: #003314; }
+.rv-opts li.wrong { border-color: var(--ng); background: rgba(255, 107, 107, .14); } .rv-opts li.wrong b { background: var(--ng); color: #fff; }
+.rv-opts em { font-style: normal; font-size: .72rem; font-weight: 900; padding: .1em .45em; border-radius: 6px; background: var(--ok); color: #003314; }
+.rv-opts em.mine { background: var(--gold); color: #2b1600; }
+.rv-ex { margin-top: .6em; font-size: .88rem; color: var(--dim); }
+.rvw-sum { margin: .8em 0; color: var(--dim); } .rvw-sum b { color: var(--text); } .rvw-sum b.ok { color: var(--ok); } .rvw-sum b.ng { color: var(--ng); }
+.rvw-tabs { display: flex; gap: .4em; margin-bottom: .9em; background: rgba(0,0,0,.25); padding: .3em; border-radius: 12px; width: fit-content; }
+.rvw-tabs.pl-tabs { margin-top: .8em; }
+.rvw-tabs .tab { font: 900 .9rem var(--font); color: var(--dim); background: none; border: 0; padding: .5em 1.1em; border-radius: 9px; cursor: pointer; }
+.rvw-tabs .tab.on { color: #2b1600; background: linear-gradient(180deg, var(--gold), var(--gold2)); }
+.review-btn { width: 100%; margin-bottom: .8em; }
+.result { max-height: calc(100vh - 2em); overflow-y: auto; }
+@media (max-width: 600px) { .rv-opts { grid-template-columns: 1fr; } .reveal, .review { padding: 1em; } }
+
 @media (max-width: 860px) {
   .room-grid, .player-hero { grid-template-columns: 1fr; }
   .player-hero { text-align: center; justify-items: center; }

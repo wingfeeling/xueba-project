@@ -248,6 +248,7 @@ function viewRoom(id) {
             <li>傷害 = 攻擊力 × 攻擊星級 − 對方防禦力 × 對方防禦星級。</li>
             <li>按「回合結束」後，對手有 <b>${d.settings.turnSeconds} 秒</b>，超時視同放棄攻擊。</li>
             <li>技能牌在下一回合生效。</li>
+            <li>每回合結束會公布本回合的答案 ${d.settings.revealSeconds} 秒；對戰結束後可以回顧整場題目。</li>
           </ul>
         </div>
       </div>
@@ -473,6 +474,7 @@ function adminSettings(v, u) {
     <hr>
     <div class="formula"><b>預設手牌</b><input type="number" name="handSize" min="1" max="12" value="${s.handSize}"> 張</div>
     <div class="formula"><b>技能影響後最少</b><input type="number" name="handMin" min="1" max="12" value="${s.handMin}"> 張，<b>最多</b><input type="number" name="handMax" min="1" max="15" value="${s.handMax}"> 張</div>
+    <div class="formula"><b>回合結束看答案</b><input type="number" name="revealSeconds" min="0" max="30" value="${s.revealSeconds}"> 秒</div>
     <div class="formula"><b>每回合時間</b><input type="number" name="turnSeconds" min="10" max="300" value="${s.turnSeconds}"> 秒</div>
     <div class="row"><button class="btn primary">儲存</button><button type="button" class="btn ghost" id="sreset">恢復預設</button></div>
   </form>`;
@@ -480,7 +482,7 @@ function adminSettings(v, u) {
   f.onsubmit = e => {
     e.preventDefault();
     const fd = new FormData(f), n = k => Number(fd.get(k));
-    const ns = { hpMul: n('hpMul'), defMul: n('defMul'), handSize: n('handSize'), handMin: n('handMin'), handMax: n('handMax'), turnSeconds: n('turnSeconds') };
+    const ns = { hpMul: n('hpMul'), defMul: n('defMul'), handSize: n('handSize'), handMin: n('handMin'), handMax: n('handMax'), turnSeconds: n('turnSeconds'), revealSeconds: n('revealSeconds') };
     if (ns.handMin > ns.handSize || ns.handSize > ns.handMax) return toast('需符合：最少 ≤ 預設 ≤ 最多', 'bad');
     D.getDB().settings = ns; D.save(); D.addLog('settings', u, ns); toast('已儲存', 'good');
   };

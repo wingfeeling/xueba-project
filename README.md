@@ -30,8 +30,10 @@ python3 -m http.server 8080   # 然後開 http://localhost:8080
 | 攻擊 | 每回合限 1 張；傷害 = 攻擊力×攻擊星級 − 對方防禦力×對方防禦星級（沒出防禦＝0） |
 | 防禦 | 擋下對手下一回合的攻擊 |
 | 技能 | 下一回合生效：增援（手牌+）、干擾（對手手牌−）、治癒、強化 |
-| 手牌 | 預設 7 張，技能影響後最少 3 張、最多 9 張（可調）；亂數抽牌，手上全是非攻擊牌時最後一張必為攻擊牌 |
+| 手牌 | 預設 7 張，技能影響後最少 3 張、最多 10 張（可調）；亂數抽牌，手上全是非攻擊牌時最後一張必為攻擊牌 |
 | 時間 | 按「回合結束」後，對手有 60 秒（可調），超時視同放棄攻擊 |
+| 看答案 | 每回合結束公布本回合題目的正確答案 5 秒（可調），之後才換對手 |
+| 賽後回顧 | 結算畫面可看本場所有作答：答對／答錯篩選、自己選的答案、正確答案、解析 |
 
 ## 學習紀錄
 每筆都記在 `logs`：登入／登出、進入教室、對戰開始與結果、**每一題**（題目、科目、星級、卡牌種類、作答選項、正解、對錯、是否超時、作答毫秒數）。
@@ -57,7 +59,7 @@ python3 -m http.server 8080   # 然後開 http://localhost:8080
 ```
 users/{uid}          role, name, studentNo?, className?
 grades/{studentNo}   name, className, chinese, english, math, total, exam
-settings/game        hpMul, defMul, handSize, handMin, handMax, turnSeconds
+settings/game        hpMul, defMul, handSize, handMin, handMax, turnSeconds, revealSeconds
 banks/{bankId}       name, subject, ownerId  └ questions/{qid}  text, options[4], star, subject（答案另存於 Worker 可讀的私有集合）
 rooms/{roomId}       code, name, bankId, ownerId
 battles/{battleId}   playerUids[2], state（回合、血量、手牌數、計時起點）
