@@ -1,14 +1,14 @@
 // ─────────────────────────────────────────────────────────────
 // 對戰房間（每場對戰一個）：雙方用 WebSocket 連進來，所有判分與計算都在這裡。
 // 省寫入的設計：
-//   • 對戰狀態只存在房間自己的儲存空間（每次作答／換回合寫 1 筆），不碰 Firestore
+//   • 對戰狀態只存在房間自己的儲存空間（每次作答／換回合寫 1 筆），不碰資料庫
 //   • 「點開題目的時間」記在 WebSocket 附帶資料，不寫儲存
 //   • 計時不用鬧鐘：由雙方畫面在時間到時通知，伺服器用自己的時鐘確認
-//   • 對戰結束才把整場紀錄一次寫進 Firestore（3 筆寫入）
+//   • 對戰結束才把整場紀錄一次寫進 D1 資料庫（同一批寫入）
 // ─────────────────────────────────────────────────────────────
 import { DurableObject } from 'cloudflare:workers';
 import * as E from './engine.js';
-import { Store } from './firestore.js';
+import { Store } from './db.js';
 
 const SAFETY_ALARM_MS = 30 * 60_000;   // 每 30 分鐘檢查一次是否有人離線不回來
 const CLEANUP_MS = 10 * 60_000;        // 結束 10 分鐘後清掉房間資料
@@ -31,7 +31,7 @@ export class BattleRoom extends DurableObject {
   save() { this.g.rows = (this.g.rows || 0) + 1; return this.ctx.storage.put('g', this.g); }   // rows：房間儲存的寫入次數（估算額度用）
 
   /**
-   * 建立對戰（讀 Firestore 3～4 次：設定、題庫、學生成績）
+   * 建立對戰（讀資料庫 3～4 筆：設定、題庫、學生成績）
    *   連線對戰：由教室大廳呼叫，players 是兩位學生
    *   對戰電腦：由 /api/battle/ai 呼叫，players 只有一位學生，ai=true；電腦對手的數值和學生本人一樣
    */
@@ -247,7 +247,7 @@ export class BattleRoom extends DurableObject {
   }
   async webSocketError(ws) { this.notifyPresence(ws); }
 
-  /** 對戰結束：整場紀錄一次寫入 Firestore；失敗就由鬧鐘重試 */
+  /** 對戰結束：整場紀錄一次寫入 D1；失敗就由鬧鐘重試 */
   async finalize() {
     const g = this.g;
     if (g.exported) return;

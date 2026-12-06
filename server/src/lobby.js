@@ -3,7 +3,7 @@
 // 線上名單與挑戰邀請都存在 WebSocket 的附帶資料裡，不寫入任何儲存空間。
 // ─────────────────────────────────────────────────────────────
 import { DurableObject } from 'cloudflare:workers';
-import { Store } from './firestore.js';
+import { Store } from './db.js';
 
 const CHALLENGE_TTL = 60_000;
 

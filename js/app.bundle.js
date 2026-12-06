@@ -2842,7 +2842,7 @@
         <button class="btn primary" id="exp">下載雲端備份（JSON）</button>
         <button class="btn ghost" id="expb">備份含最近一年的對戰紀錄</button>
       </div>
-      <p class="note">備份會讀取整個資料庫：學生 1,000 人約用掉 3,000 次讀取（每天免費 5 萬次）；含對戰紀錄時，每一場再多 1 次。</p>
+      <p class="note">備份會讀取整個資料庫：學生 1,000 人大約讀取幾千列，D1 每天的免費額度是 500 萬列，不用擔心。</p>
       <hr>
       <h3>從試玩版搬資料</h3>
       <p class="note">在試玩版的「註冊組 › 資料備份」匯出的檔案，可以把<b>題庫、教室（保留原本的編號）、數值設定</b>搬上雲端。成績請用「成績匯入」上傳原始的 CSV。</p>
@@ -2940,7 +2940,7 @@
         if (CLOUD2 && !fc.value && !fr.value) {
           rows = [];
           data = null;
-          body.innerHTML = '<p class="empty">請先選擇班級或教室。<br><small>（每次查詢會讀取資料庫：學生人數 ×2，加上期間內的對戰場數）</small></p>';
+          body.innerHTML = '<p class="empty">請先選擇班級或教室。<br><small>（每次查詢大約讀取「學生人數 × 2 ＋ 期間內場數」列資料）</small></p>';
           return;
         }
         body.innerHTML = loadingHTML("統計中…");
@@ -2985,7 +2985,7 @@
           <td><div class="rate"><i style="width:${r.rate}%"></i><span>${r.n ? r.rate + "%" : "—"}</span></div></td>
           ${r.byStar.map(([o, n]) => `<td class="${n ? o / n >= 0.7 ? "good" : o / n < 0.4 ? "weak" : "" : "dim"}">${n ? pct2(o, n) + "%" : "—"}</td>`).join("")}
           <td>${r.avgSec || "—"}</td><td>${r.wins}/${r.battles}</td></tr>`).join("") || '<tr><td colspan="16" class="empty">這段期間沒有資料</td></tr>'}</tbody></table></div>
-        ${CLOUD2 ? `<p class="note">這次查詢讀取資料庫 ${data.reads} 次。</p>` : ""}`;
+        ${CLOUD2 ? `<p class="note">這次查詢讀取資料庫 ${data.reads} 列（每天免費 500 萬列）。</p>` : ""}`;
       };
       await compute();
       fc.onchange = compute;

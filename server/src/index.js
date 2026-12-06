@@ -7,9 +7,10 @@
 //   GET  /ws/battle/:對戰ID?token=…    對戰房間
 // ─────────────────────────────────────────────────────────────
 import { verifyToken } from './auth.js';
-import { Store } from './firestore.js';
+import { Store } from './db.js';
 import { whoami } from './identity.js';
 import { handleApi } from './api.js';
+import { firebaseProjectId as fbProjectId } from './fbconfig.js';
 export { Lobby } from './lobby.js';
 export { BattleRoom } from './battle.js';
 
@@ -33,7 +34,13 @@ export default {
     const parts = url.pathname.split('/').filter(Boolean);
     const origin = allowedOrigin(req, env, url);
 
-    if (url.pathname === '/health') return json({ ok: true, mode: env.AUTH_MODE === 'dev' ? 'dev' : 'production' }, 200, origin);
+    // 健康檢查：架設後打開 /health 可以確認伺服器、資料庫、Firebase 設定都正常
+    if (url.pathname === '/health') {
+      let firebaseProjectId = null, database = false;
+      try { firebaseProjectId = await fbProjectId(env); } catch { }
+      try { await new Store(env).get('settings/game'); database = true; } catch { }
+      return json({ ok: true, mode: env.AUTH_MODE === 'dev' ? 'dev' : 'production', database, firebaseProjectId, adminEmailsSet: !!env.ADMIN_EMAILS }, 200, origin);
+    }
 
     // 本機模擬專用：查看某場對戰寫進資料庫的紀錄
     if (parts[0] === 'dev' && parts[1] === 'record' && env.AUTH_MODE === 'dev' && env.DATA_MODE === 'mock') {

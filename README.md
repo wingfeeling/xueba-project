@@ -6,17 +6,17 @@
 | 模式 | 什麼時候 | 資料存在哪 | 登入 |
 |---|---|---|---|
 | 試玩模式 | `site-config.js` 的 firebase 設定是空的 | 這台電腦的瀏覽器 | 學號＋姓名；老師／註冊組選帳號 |
-| 正式模式 | 填好 `site-config.js` | 雲端（Firestore），經過伺服器存取 | 學校 Google 帳號 |
+| 正式模式 | 填好 `site-config.js` | Cloudflare D1，經過伺服器存取 | 學校 Google 帳號（Firebase） |
 
 正式模式下，學生可以「🤖 對戰電腦」或「🌐 連線對戰（兩台裝置）」，兩種都在伺服器上判分，瀏覽器拿不到答案。
 
 ## 架設（不用安裝 Node.js）
 完整步驟見 **`deploy-guide.html`**（用瀏覽器打開）。摘要：
 1. GitHub 建立私有庫，用網頁上傳這個資料夾的所有檔案（確認有 `.assetsignore`）。
-2. Firebase：開啟 Google 登入、建立 Firestore（規則全部關閉，見 `firestore.rules`）、取得網頁設定值、下載服務帳戶金鑰。
-3. Cloudflare：Workers & Pages › 匯入 GitHub 存放庫。專案名稱 `xueba`、根目錄 `server`、建置指令 `npm run build:web`、部署指令 `npx wrangler deploy`。
-4. Cloudflare 設定變數和機密：`FIREBASE_SERVICE_ACCOUNT`（機密，金鑰 JSON 全文）、`ADMIN_EMAILS`（文字，第一位註冊組的信箱）。
-5. Firebase 授權網域加入網站網址；在 GitHub 網頁編輯 `site-config.js` 填入設定值。之後每次 Commit 都會自動部署。
+2. Firebase：只開啟 Google 登入、取得網頁設定值（不用 Firestore、不用金鑰）。
+3. Cloudflare：Workers & Pages › 匯入 GitHub 存放庫。專案名稱 `xueba`、根目錄 `server`、建置指令 `npm run build:web`、部署指令 `npx wrangler deploy`。D1 資料庫 `xueba-db` 在第一次部署時自動建立，資料表由程式自動建立。
+4. Cloudflare 設定變數：`ADMIN_EMAILS`（文字，第一位註冊組的信箱）。這是唯一要設定的值。
+5. Firebase 授權網域加入網站網址；在 GitHub 網頁編輯 `site-config.js` 填入設定值（伺服器也從這裡讀 `projectId`）。打開 `/health` 確認。之後每次 Commit 都會自動部署。
 
 ## 遊戲規則
 | 項目 | 規則 |
@@ -56,12 +56,14 @@
 | `server/src/identity.js` | 由登入帳號判斷身分 |
 | `server/src/lobby.js`、`battle.js` | 教室大廳、對戰房間（含電腦對手） |
 | `server/src/engine.js` | 對戰規則（伺服器版） |
-| `server/src/firestore.js` | 用服務帳戶讀寫 Firestore |
+| `server/src/db.js` | Cloudflare D1 資料庫存取（資料表自動建立） |
+| `server/src/fbconfig.js` | 從 site-config.js 讀 Firebase 專案 ID（驗證登入用） |
 | `server/test/` | 自動測試（開發者用） |
 
 修改 `js/` 之後，Cloudflare 部署時會自動執行 `npm run build:web` 重新打包 `js/app.bundle.js`。
 
-## Firestore 資料結構（只有伺服器讀寫）
+## 資料結構（Cloudflare D1，只有伺服器讀寫）
+資料表 `docs(col, id, data JSON)`：每種資料一個 `col`，常用查詢欄位有索引；另有 `battle_players(student_no, battle_id)`。
 ```
 settings/game            hpMul, subjectCount, defMul, handSize, handMin, handMax, turnSeconds, revealSeconds, classes[], studentEmailPattern
 staff/{信箱}             role(admin|teacher), name

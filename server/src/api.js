@@ -3,7 +3,7 @@
 // 每個請求都要帶 Firebase 登入憑證（Authorization: Bearer …），伺服器驗證後依身分決定能做什麼。
 // ─────────────────────────────────────────────────────────────
 import { verifyToken } from './auth.js';
-import { Store, ConflictError } from './firestore.js';
+import { Store, ConflictError } from './db.js';
 import { whoami, forgetIdentities } from './identity.js';
 import { DEFAULT_SETTINGS, statsOf } from '../../js/formula.js';
 

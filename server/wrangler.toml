@@ -12,12 +12,20 @@ keep_vars = true
 # 靜態檔案的請求不算進每日請求額度。不公開的檔案（server 資料夾等）列在 ../.assetsignore
 [assets]
 directory = ".."
+binding = "ASSETS"   # 伺服器讀 site-config.js 用
 not_found_handling = "404-page"
 
-# 正式環境的設定都在 Cloudflare 網頁：Workers & Pages › xueba › 設定 › 變數和機密
-#   FIREBASE_SERVICE_ACCOUNT（機密）：Firebase 服務帳戶金鑰 JSON 的完整內容
+# 資料庫：Cloudflare D1。第一次自動部署時會自動建立（名稱 xueba-db），不用先去主控台建立。
+# 如果部署紀錄說沒辦法自動建立：到 Cloudflare 主控台 › 儲存空間和資料庫 › D1 建立一個叫 xueba-db 的資料庫，
+# 把它的「資料庫 ID」填到下面 database_id（把 # 拿掉），再 Commit。
+[[d1_databases]]
+binding = "DB"
+database_name = "xueba-db"
+# database_id = "貼上資料庫 ID"
+
+# 正式環境只需要在 Cloudflare 網頁設定一個變數：Workers & Pages › xueba › 設定 › 變數和機密
 #   ADMIN_EMAILS（文字）：第一位註冊組的學校信箱（多位用逗號分隔）
-# 機密絕對不要寫在這個檔案裡。
+# Firebase 專案 ID 會直接從 site-config.js 讀取，不用另外設定。
 
 [[durable_objects.bindings]]
 name = "LOBBY"

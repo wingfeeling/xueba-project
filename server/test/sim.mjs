@@ -152,7 +152,7 @@ ok(rec.answers.some(a => a.timeout), '超時未作答也有記錄');
 const totalCorrect = rec.answers.filter(a => a.correct).length;
 ok(totalCorrect === v.P[0].correct + v.P[1].correct, `答對題數一致（${totalCorrect} 題）`);
 console.log(`\n  📊 本場：${v.turnNo} 回合、${rec.answers.length} 題`);
-console.log(`     房間儲存寫入 ${rec._rows} 筆；Firestore：進大廳每人讀 2 次＋開局讀 4 次，結束寫 3 次`);
+console.log(`     房間儲存寫入 ${rec._rows} 筆；D1：開局讀約 4 列，結束時寫入整場紀錄與統計`);
 
 P.forEach(p => p.ws.close()); A.ws.close(); B.ws.close();
 console.log(`\n結果：${pass} 項通過，${fail} 項失敗`);

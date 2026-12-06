@@ -2,7 +2,7 @@
 //   node test/run-local.mjs
 import { spawn } from 'node:child_process';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const wr = spawn('npx', ['wrangler', 'dev', '--port', '8787', '--ip', '127.0.0.1', '--env-file', '.dev.vars.example'], { cwd: new URL('..', import.meta.url).pathname, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+const wr = spawn('npx', ['wrangler', 'dev', '--port', '8787', '--ip', '127.0.0.1', '--env-file', '.dev.vars.example', '--persist-to', `/tmp/xueba-test-${Date.now()}`], { cwd: new URL('..', import.meta.url).pathname, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
 const stop = () => { try { process.kill(-wr.pid, 'SIGTERM'); } catch { } };   // 連同 wrangler 啟動的子程序一起關掉
 process.on('SIGINT', () => { stop(); process.exit(130); });
 let out = ''; wr.stdout.on('data', d => out += d); wr.stderr.on('data', d => out += d);

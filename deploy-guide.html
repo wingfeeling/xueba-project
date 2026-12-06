@@ -54,7 +54,7 @@
     <li><a href="#arch">整體架構</a></li>
     <li><a href="#prep">事前準備</a></li>
     <li><a href="#github">GitHub：上傳程式</a></li>
-    <li><a href="#firebase">Firebase：登入與資料庫</a></li>
+    <li><a href="#firebase">Firebase：Google 登入</a></li>
     <li><a href="#cloudflare">Cloudflare：自動部署</a></li>
     <li><a href="#domain">Firebase：允許網站登入</a></li>
     <li><a href="#config">填寫網站設定</a></li>
@@ -72,15 +72,16 @@
   <div class="arch">
     <div class="box"><b>GitHub</b><small>私有庫，放程式碼</small></div>
     <div class="arrow">→</div>
-    <div class="box"><b>Cloudflare</b><small>網站＋伺服器<br>推送後自動部署</small></div>
+    <div class="box"><b>Cloudflare</b><small>網站＋伺服器＋D1 資料庫<br>推送後自動部署</small></div>
     <div class="arrow">→</div>
-    <div class="box"><b>Firebase</b><small>Google 登入＋資料庫</small></div>
+    <div class="box"><b>Firebase</b><small>只負責 Google 登入</small></div>
   </div>
   <ul>
-    <li><b>網站和伺服器是同一個 Cloudflare 專案，只有一個網址。</b>伺服器負責：資料 API（成績、題庫、教室、學習分析）、教室大廳、對戰房間、對戰電腦。</li>
-    <li><b>瀏覽器不直接碰資料庫。</b>老師、註冊組、學生的資料都經過伺服器，伺服器會檢查每個人的身分。資料庫的安全規則因此可以全部關閉，最不容易出錯。</li>
+    <li><b>網站、伺服器、資料庫都在同一個 Cloudflare 專案，只有一個網址。</b>伺服器負責：資料 API（成績、題庫、教室、學習分析）、教室大廳、對戰房間、對戰電腦。資料存在 Cloudflare 的 <b>D1 資料庫</b>。</li>
+    <li><b>Firebase 只用來登入。</b>學生、老師、註冊組用學校 Google 帳號登入，伺服器驗證登入憑證後才讀寫資料庫。</li>
+    <li><b>瀏覽器不直接碰資料庫。</b>每個請求都經過伺服器，伺服器會檢查身分：學生拿不到答案、看不到別人的資料。</li>
     <li><b>正確答案只在伺服器。</b>不論連線對戰或對戰電腦，學生的瀏覽器都拿不到答案。</li>
-    <li><b>對戰中不寫資料庫。</b>對戰過程在伺服器的房間裡進行，結束後才把整場紀錄一次寫進資料庫。</li>
+    <li><b>不用保管任何機密金鑰。</b>整個架設過程只需要設定一個「第一位註冊組的信箱」。</li>
   </ul>
 </section>
 
@@ -89,7 +90,7 @@
   <ul>
     <li>一個學校的 Google 帳號（建議用註冊組的公務帳號，Firebase 和第一位註冊組都用它）。</li>
     <li>GitHub 帳號、Cloudflare 帳號（都用免費方案，可以用同一個信箱註冊）。</li>
-    <li>專案壓縮檔 <code>xueba-project-v4.zip</code>，先在電腦上<b>解壓縮</b>。</li>
+    <li>專案壓縮檔 <code>xueba-project-v5.zip</code>，先在電腦上<b>解壓縮</b>。</li>
     <li>建議用電腦版 Chrome 或 Edge 操作。</li>
   </ul>
   <div class="callout ok">以下全部都在網頁上操作。不需要安裝任何軟體。</div>
@@ -119,52 +120,32 @@ node_modules
 </section>
 
 <section id="firebase">
-  <h2><span class="step-no">2</span>Firebase：登入與資料庫</h2>
+  <h2><span class="step-no">2</span>Firebase：Google 登入</h2>
+  <p>Firebase 只用來讓大家用學校 Google 帳號登入，資料不放在這裡。</p>
   <h3>2-1 建立專案</h3>
   <ol class="steps">
     <li>到 <a href="https://console.firebase.google.com">Firebase 主控台</a>，用學校 Google 帳號登入 › <b>建立專案</b>，名稱例如 <code>xueba</code>。</li>
-    <li>Google Analytics 可以關閉。建立完成後進入專案。</li>
-    <li>專案方案維持 <b>Spark（免費）</b>，不用升級。</li>
+    <li>Google Analytics 可以關閉。專案方案維持 <b>Spark（免費）</b>，不用升級。</li>
   </ol>
   <h3>2-2 開啟 Google 登入</h3>
   <ol class="steps">
     <li>左側 <b>建構 › Authentication</b> › <b>開始使用</b>。</li>
     <li><b>登入方式</b>分頁 › 選 <b>Google</b> › 開啟 › 填支援電子郵件 › <b>儲存</b>。</li>
   </ol>
-  <h3>2-3 建立資料庫並關閉直接存取</h3>
-  <ol class="steps">
-    <li>左側 <b>建構 › Firestore Database</b> › <b>建立資料庫</b>。</li>
-    <li>位置選 <b>asia-east1（台灣）</b>，模式選 <b>正式版模式</b>。（位置建立後不能改）</li>
-    <li>建好後點上方的 <b>規則</b>分頁，把內容全部換成下面這段，按 <b>發布</b>：
-<pre><code>rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /{document=**} {
-      allow read, write: if false;
-    }
-  }
-}</code></pre>
-      這段的意思是「任何人都不能從瀏覽器直接讀寫」。網站的資料都經過伺服器，所以這樣設定就對了。（專案裡的 <code>firestore.rules</code> 也是同一段）</li>
-  </ol>
-  <h3>2-4 取得網頁設定值</h3>
+  <h3>2-3 取得網頁設定值</h3>
   <ol class="steps">
     <li>左上角齒輪 › <b>專案設定</b> › <b>一般</b>分頁，往下捲到「你的應用程式」，點網頁圖示 <code>&lt;/&gt;</code>。</li>
     <li>應用程式暱稱填 <code>xueba-web</code>，<b>不要</b>勾 Firebase Hosting，按註冊。</li>
     <li>畫面會出現一段 <code>firebaseConfig</code>，記下其中 4 個值：<code>apiKey</code>、<code>authDomain</code>、<code>projectId</code>、<code>appId</code>。第 5 步會用到。<br><small>這 4 個值本來就會公開在網頁上，不是密碼。</small></li>
   </ol>
-  <h3>2-5 下載服務帳戶金鑰（伺服器用）</h3>
-  <ol class="steps">
-    <li><b>專案設定 › 服務帳戶</b>分頁 › <b>產生新的私密金鑰</b> › 確認。電腦會下載一個 <code>.json</code> 檔。</li>
-    <li>先放著，第 3 步會用記事本打開它，把內容貼到 Cloudflare。</li>
-  </ol>
-  <div class="callout bad"><b>這個金鑰等於資料庫的萬用鑰匙。</b>不要上傳到 GitHub、不要寄給別人、不要放在雲端硬碟。貼到 Cloudflare 之後就把檔案刪掉（資源回收筒也要清掉）。萬一外流，回到這個頁面把它刪除，再產生一把新的。</div>
+  <div class="callout ok">不需要建立 Firestore 資料庫，也不需要下載任何金鑰。</div>
 </section>
 
 <section id="cloudflare">
   <h2><span class="step-no">3</span>Cloudflare：自動部署</h2>
   <h3>3-1 連結 GitHub</h3>
   <ol class="steps">
-    <li>登入 <a href="https://dash.cloudflare.com">Cloudflare 主控台</a> › 左側 <b>Workers &amp; Pages</b> › <b>建立應用程式</b>（Create application）。</li>
+    <li>登入 <a href="https://dash.cloudflare.com">Cloudflare 主控台</a> › 左側 <b>Workers &amp; Pages</b› <b>建立應用程式</b>（Create application）。</li>
     <li>選 <b>匯入存放庫</b>（Import a repository）› 連結 GitHub 帳號。授權時建議選 <b>Only select repositories</b>，只勾 <code>xueba</code>。</li>
     <li>選擇 <code>xueba</code> 存放庫，進入設定畫面，照下表填：
       <table>
@@ -178,21 +159,29 @@ service cloud.firestore {
     <li>按 <b>部署</b>。第一次大約 1～3 分鐘。完成後會拿到網址，例如 <code>https://xueba.你的帳號.workers.dev</code>，先記下來。</li>
   </ol>
   <div class="callout">這時候打開網址會看到<b>試玩模式</b>（學號＋姓名登入），這是正常的。填好第 5 步的設定後才會變成正式模式。</div>
-  <h3>3-2 設定伺服器的變數和機密</h3>
+  <h3>3-2 確認資料庫已自動建立</h3>
+  <ol class="steps">
+    <li>第一次部署時，Cloudflare 會自動建立一個叫 <code>xueba-db</code> 的 D1 資料庫。到左側 <b>儲存空間和資料庫</b>（Storage &amp; Databases）› <b>D1</b>，看得到 <code>xueba-db</code> 就對了。</li>
+    <li>資料表會在網站第一次使用時自動建立，<b>不用</b>在主控台執行任何 SQL。</li>
+  </ol>
+  <div class="callout warn"><b>如果部署失敗，紀錄裡說沒辦法建立資料庫：</b>
+    <ol>
+      <li>在 D1 頁面按 <b>建立資料庫</b>，名稱填 <code>xueba-db</code>，建立後複製「資料庫 ID」。</li>
+      <li>到 GitHub 編輯 <code>server/wrangler.toml</code>，找到 <code># database_id = "貼上資料庫 ID"</code> 這一行，把開頭的 <code>#</code> 刪掉，引號裡換成剛剛複製的 ID，Commit changes。</li>
+    </ol></div>
+  <h3>3-3 設定第一位註冊組</h3>
   <ol class="steps">
     <li>在 Workers &amp; Pages 點 <code>xueba</code> › <b>設定</b>（Settings）› <b>變數和機密</b>（Variables and Secrets）› <b>新增</b>。</li>
-    <li>新增第一個：類型 <b>機密</b>（Secret），名稱 <code>FIREBASE_SERVICE_ACCOUNT</code>，值：用記事本打開 2-5 下載的 <code>.json</code>，<b>全選、複製整個內容</b>貼上。</li>
-    <li>新增第二個：類型 <b>文字</b>（Text），名稱 <code>ADMIN_EMAILS</code>，值：第一位註冊組的學校信箱（例如 <code>registrar@abc.tp.edu.tw</code>；多位用逗號分隔）。</li>
+    <li>類型 <b>文字</b>（Text），名稱 <code>ADMIN_EMAILS</code>，值：第一位註冊組的學校信箱（例如 <code>registrar@abc.tp.edu.tw</code>；多位用逗號分隔）。</li>
     <li>按 <b>部署</b>（Deploy）儲存。</li>
-    <li>回到電腦，把那個 <code>.json</code> 金鑰檔刪掉。</li>
   </ol>
-  <div class="callout ok">這兩個值存在 Cloudflare 上，之後 GitHub 每次自動部署都會保留，不用重設。不需要設定其他變數。</div>
+  <div class="callout ok">這是唯一需要在 Cloudflare 設定的值，之後 GitHub 每次自動部署都會保留。</div>
 </section>
 
 <section id="domain">
   <h2><span class="step-no">4</span>Firebase：允許網站登入</h2>
   <ol class="steps">
-    <li>Firebase 主控台 › <b>Authentication</b> › <b>設定</b>分頁 › <b>授權網域</b> › <b>新增網域</b>。</li>
+    <li>Firebase 主控台 › <b>Authentication</b› <b>設定</b>分頁 › <b>授權網域</b› <b>新增網域</b>。</li>
     <li>填入第 3 步拿到的網址，<b>只填網域</b>，不要 <code>https://</code>：例如 <code>xueba.你的帳號.workers.dev</code>。</li>
     <li>之後如果改用學校自己的網址（例如 <code>xueba.abc.tp.edu.tw</code>），也要加到這裡。</li>
   </ol>
@@ -202,7 +191,7 @@ service cloud.firestore {
   <h2><span class="step-no">5</span>填寫網站設定</h2>
   <ol class="steps">
     <li>到 GitHub 的 <code>xueba</code> 專案，點 <code>site-config.js</code> › 右上角鉛筆圖示（Edit）。</li>
-    <li>把 2-4 記下的 4 個值填進引號裡；<code>schoolDomain</code> 填學校 Google 帳號 @ 後面的網域（例如 <code>abc.tp.edu.tw</code>），登入時就只會出現學校帳號：
+    <li>把 2-3 記下的 4 個值填進引號裡；<code>schoolDomain</code> 填學校 Google 帳號 @ 後面的網域（例如 <code>abc.tp.edu.tw</code>），登入時就只會出現學校帳號：
 <pre><code>window.XUEBA_CONFIG = {
   firebase: {
     apiKey: 'AIzaSy……',
@@ -212,7 +201,10 @@ service cloud.firestore {
   },
   schoolDomain: 'abc.tp.edu.tw',
 };</code></pre></li>
-    <li>按 <b>Commit changes</b>。Cloudflare 會自動重新部署，大約 1～2 分鐘。</li>
+    <li>按 <b>Commit changes</b>。Cloudflare 會自動重新部署，大約 1～2 分鐘。伺服器也會讀這個檔案的 <code>projectId</code> 來驗證登入，不用另外設定。</li>
+    <li>打開 <code>https://你的網址/health</code> 檢查，應該看到：
+<pre><code>{"ok":true,"mode":"production","database":true,"firebaseProjectId":"xueba-xxxx","adminEmailsSet":true}</code></pre>
+      <code>database</code> 是 <code>true</code>、<code>firebaseProjectId</code> 是你的專案、<code>adminEmailsSet</code> 是 <code>true</code>，就都設定好了。</li>
     <li>重新整理網站，登入畫面變成「🔑 用學校 Google 帳號登入」，就是正式模式了。</li>
   </ol>
   <div class="callout">部署進度可以在 Cloudflare › Workers &amp; Pages › xueba › <b>部署</b>（Deployments）看到。如果顯示失敗，點進去看建置紀錄（Build log），常見原因列在<a href="#faq">常見問題</a>。</div>
@@ -257,7 +249,8 @@ service cloud.firestore {
     <li>對戰中重新整理頁面，會回到同一場。</li>
     <li>老師的「學習分析」看得到剛才的作答紀錄。</li>
     <li>用不是學校的 Google 帳號登入，會被擋下。</li>
-    <li>GitHub 專案是 <b>Private</b>，裡面沒有任何 <code>.json</code> 金鑰檔。</li>
+    <li>GitHub 專案是 <b>Private</b>。</li>
+    <li>打開 <code>/health</code>，<code>database</code>、<code>adminEmailsSet</code> 都是 <code>true</code>。</li>
   </ul>
 </section>
 
@@ -273,26 +266,26 @@ service cloud.firestore {
 <section id="quota">
   <h2>免費額度與用量</h2>
   <table>
-    <tr><th>項目</th><th>免費額度</th><th>用量</th><th>重置時間（台灣）</th></tr>
-    <tr><td>伺服器的房間儲存寫入</td><td>每天 10 萬筆</td><td>連線對戰每場約 45 筆；對戰電腦每場約 90 筆</td><td>早上 8:00</td></tr>
-    <tr><td>伺服器請求</td><td>每天 10 萬次</td><td>學生每次登入約 3～5 次；連線對戰每場約 10～20 次；對戰電腦每場約 40～50 次</td><td>早上 8:00</td></tr>
-    <tr><td>Firestore 寫入</td><td>每天 2 萬筆</td><td>每場 2～3 筆；每次登入 2 筆；每次進教室 1 筆；匯入成績每人 1～2 筆</td><td>下午 3:00 或 4:00</td></tr>
-    <tr><td>Firestore 讀取</td><td>每天 5 萬筆</td><td>每次登入約 3～6 筆；每場開局 3～4 筆；學習分析每次約「學生人數 × 2 ＋ 期間內場數」</td><td>下午 3:00 或 4:00</td></tr>
-    <tr><td>網站檔案</td><td>不限次數</td><td>—</td><td>—</td></tr>
-    <tr><td>自動部署（建置）</td><td>每月有免費建置時間</td><td>每次約 1～3 分鐘</td><td>每月</td></tr>
+    <tr><th>項目</th><th>免費額度</th><th>用量</th></tr>
+    <tr><td>對戰房間的儲存寫入</td><td>每天 10 萬列</td><td>連線對戰每場約 45 列；對戰電腦每場約 90 列</td></tr>
+    <tr><td>伺服器請求</td><td>每天 10 萬次</td><td>學生每次登入約 3～5 次；連線對戰每場約 10～20 次；對戰電腦每場約 40～50 次</td></tr>
+    <tr><td>D1 資料庫寫入</td><td>每天 10 萬列</td><td>每次登入約 4 列；進教室 2 列；每場對戰約 8 列；匯入成績每人約 2 列</td></tr>
+    <tr><td>D1 資料庫讀取</td><td>每天 500 萬列</td><td>每次登入約 4 列；每場開局約 4 列；學習分析每次約「學生人數 × 2 ＋ 期間內場數」</td></tr>
+    <tr><td>D1 儲存空間</td><td>總共 5 GB</td><td>一場對戰約 10～20 KB，存幾十萬場也用不完</td></tr>
+    <tr><td>網站檔案</td><td>不限次數</td><td>—</td></tr>
+    <tr><td>自動部署（建置）</td><td>每月有免費建置時間</td><td>每次約 1～3 分鐘</td></tr>
   </table>
+  <p>每天的額度在<b>台灣時間早上 8:00</b> 重置。以上數字以 Cloudflare 官網為準。</p>
   <p>用「段考平均 × 10」模擬 500 場：平均每場約 <b>12 回合</b>（每人 6 回合）、每人答約 13 題，大約 <b>7 分鐘</b>。</p>
-  <p>每天的上限主要是「房間儲存寫入」：全校每天大約可以打 <b>2,000 場連線對戰</b>，或 <b>1,000 場對戰電腦</b>（兩種混合時介於中間）。</p>
+  <p>每天的上限主要是「對戰房間的儲存寫入」：全校每天大約可以打 <b>2,000 場連線對戰</b>，或 <b>1,000 場對戰電腦</b>（兩種混合時介於中間）。Cloudflare 的說明沒有寫清楚 D1 和對戰房間的寫入額度是否共用；就算共用，D1 每天的寫入也只占幾千列，影響不大。</p>
   <h3>超過額度會怎樣</h3>
   <ul>
-    <li>Cloudflare 免費方案：超過當天額度後，新的對戰會無法進行，到隔天早上 8 點恢復。</li>
-    <li>Firebase 免費方案：超過後暫時無法登入和存紀錄（對戰紀錄會在之後幾個小時自動重試寫入）。</li>
-    <li>需要更多時可以升級成依用量付費的方案；升級前會先跟你確認。</li>
+    <li>超過當天額度後，新的對戰或資料讀寫會失敗，到隔天早上 8 點恢復。</li>
+    <li>需要更多時可以升級成 Cloudflare 的付費方案，沒有每天的上限；升級前會先跟你確認。</li>
   </ul>
   <h3>去哪裡看用量</h3>
   <ul>
-    <li>Cloudflare：Workers &amp; Pages › xueba › 指標（Metrics）；Durable Objects 的用量在帳戶的用量頁。</li>
-    <li>Firebase：Firestore Database › 用量。</li>
+    <li>Cloudflare：Workers &amp; Pages › xueba › 指標（Metrics）；D1 › xueba-db › 指標；Durable Objects 的用量在帳戶的用量頁。</li>
   </ul>
 </section>
 
@@ -303,13 +296,16 @@ service cloud.firestore {
     <li>建置紀錄出現專案名稱不符：Cloudflare 的專案名稱必須是 <code>xueba</code>（和 <code>server/wrangler.toml</code> 的 <code>name</code> 一樣）。</li>
     <li>找不到 <code>package.json</code>：根目錄要填 <code>server</code>。</li>
     <li>出現檔案數量過多或檔案太大：GitHub 上缺少 <code>.assetsignore</code>，照第 1 步補上。</li>
+    <li>說沒辦法建立 D1 資料庫：照 3-2 的黃色框手動建立。</li>
   </ul>
   <h3>網站還是試玩模式</h3>
   <ul><li><code>site-config.js</code> 的 <code>apiKey</code> 還是空的，或部署還沒完成。也可能是瀏覽器快取，按 Ctrl + F5 重新整理。</li></ul>
   <h3>按登入後出現「這個網址還沒加入 Firebase 的授權網域」</h3>
   <ul><li>照第 4 步把網址加到授權網域。</li></ul>
-  <h3>登入後出現「伺服器還沒設定 FIREBASE_SERVICE_ACCOUNT」或「不是正確的 JSON」</h3>
-  <ul><li>回到 3-2，重新貼一次金鑰：要貼 <code>.json</code> 檔的完整內容，從第一個 <code>{</code> 到最後一個 <code>}</code>。如果金鑰檔已經刪了，到 Firebase 再產生一把新的。</li></ul>
+  <h3>登入後出現「site-config.js 還沒填 Firebase 的 projectId」</h3>
+  <ul><li>照第 5 步把 <code>projectId</code> 填好，等部署完成再試。</li></ul>
+  <h3>出現「伺服器還沒綁定 D1 資料庫」</h3>
+  <ul><li>打開 <code>/health</code>，如果 <code>database</code> 是 <code>false</code>，到 Cloudflare 的 D1 頁面確認有沒有 <code>xueba-db</code>；沒有就照 3-2 的黃色框手動建立。</li></ul>
   <h3>註冊組登入後變成「不是本校的學生或老師」</h3>
   <ul><li>確認 <code>ADMIN_EMAILS</code> 的信箱拼字正確，而且是用這個帳號登入。修改變數後要按部署。</li></ul>
 </section>
@@ -317,10 +313,10 @@ service cloud.firestore {
 <section id="security">
   <h2>安全注意事項</h2>
   <ul>
-    <li><b>服務帳戶金鑰</b>只存在 Cloudflare 的「機密」裡。不要放進 GitHub、不要寄送、不要留在電腦裡。</li>
     <li>GitHub 專案保持 <b>Private</b>。</li>
-    <li>Firestore 規則保持「全部關閉」（第 2-3 步）。所有資料都經過伺服器，伺服器會檢查身分：學生拿不到答案、看不到別人的資料；只有註冊組能改成績、設定和帳號。</li>
+    <li>資料都在 D1，只有伺服器存取得到；瀏覽器沒有任何直接連資料庫的方式。伺服器會檢查身分：學生拿不到答案、看不到別人的資料；只有註冊組能改成績、設定和帳號。</li>
     <li>Cloudflare 上<b>不要</b>新增 <code>AUTH_MODE</code> 或 <code>DATA_MODE</code> 變數。那是開發者在自己電腦測試用的模擬模式，在正式網站開啟的話，任何人只要知道學號就能冒充別人。</li>
+    <li>建議每次段考後在「註冊組 › 資料」下載一份備份。D1 本身也有「時間回溯」（Time Travel），誤刪資料時免費方案可以還原到最近 7 天內的某個時間點。</li>
     <li>老師離職或調校時，記得在「老師帳號」移除。</li>
   </ul>
 </section>

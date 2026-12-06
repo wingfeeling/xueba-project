@@ -1,0 +1,180 @@
+// ─────────────────────────────────────────────────────────────
+// 資料庫：Cloudflare D1（SQLite）
+// 網站的瀏覽器一律不直接碰資料庫，全部經過這個伺服器（binding 名稱 DB）。
+//
+// 資料表：
+//   docs(col, id, data)          一筆資料一列，data 是 JSON；col 是種類（grades、rooms、battles…）
+//   battle_players(student_no, battle_id)   查「某位學生打過的對戰」用
+// 查詢常用的欄位都有索引（只建在該種類上），讀取時只掃描符合的列，省 D1 的「讀取列數」額度。
+// 資料表第一次執行時自動建立，不需要在主控台執行任何 SQL。
+// DATA_MODE=mock（本機模擬測試）時，空的資料庫會先放入示範資料。
+// ─────────────────────────────────────────────────────────────
+import { MOCK } from './mockdata.js';
+
+const SCHEMA_VERSION = 1;
+export const COLS = ['settings', 'staff', 'grades', 'studentEmails', 'users', 'banks', 'bankSecrets', 'rooms', 'battles', 'studentStats', 'logs'];
+const INDEXES = [
+  ['rooms', 'ownerId'], ['rooms', 'name'], ['grades', 'className'], ['studentStats', 'className'],
+  ['battles', 'endedAt'], ['battles', 'roomCode'], ['logs', 'studentNo'],
+];
+const SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (col, id)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS battle_players (student_no TEXT NOT NULL, battle_id TEXT NOT NULL, PRIMARY KEY (student_no, battle_id)) WITHOUT ROWID',
+  ...INDEXES.map(([c, f]) => `CREATE INDEX IF NOT EXISTS i_${c}_${f} ON docs (json_extract(data, '$.${f}')) WHERE col = '${c}'`),
+];
+
+const IDENT = /^[A-Za-z][A-Za-z0-9_]*$/;
+const OPS = { '==': '=', '>=': '>=', '<=': '<=', '>': '>', '<': '<' };
+const checkCol = c => { if (!COLS.includes(c)) throw new Error('未知的資料種類：' + c); return c; };
+const checkField = f => { if (!IDENT.test(f)) throw new Error('欄位名稱不正確：' + f); return f; };
+function split(path) {
+  const i = path.indexOf('/');
+  return [checkCol(path.slice(0, i)), path.slice(i + 1)];
+}
+const parse = s => { try { return JSON.parse(s); } catch { return null; } };
+
+let readyP = null;   // 每個伺服器執行個體只檢查一次資料表
+
+export class ConflictError extends Error { }
+
+export class Store {
+  constructor(env) {
+    this.env = env; this.db = env.DB;
+    this.reads = 0; this.writes = 0;   // 這次請求用掉的 D1 讀取／寫入列數（估算額度用）
+  }
+  count(r) { const m = r?.meta || {}; this.reads += m.rows_read || 0; this.writes += m.rows_written || 0; return r; }
+  async ready() {
+    if (!this.db) throw new Error('伺服器還沒綁定 D1 資料庫（wrangler.toml 的 d1_databases）');
+    if (!readyP) readyP = setup(this.db, this.env).catch(e => { readyP = null; throw e; });
+    return readyP;
+  }
+
+  /** 讀一筆；沒有就回傳 null */
+  async get(path) {
+    await this.ready();
+    const [c, id] = split(path);
+    const r = this.count(await this.db.prepare('SELECT data FROM docs WHERE col = ?1 AND id = ?2').bind(c, id).all());
+    return r.results.length ? parse(r.results[0].data) : null;
+  }
+
+  /** 寫一筆。merge=true 只更新給的欄位；mustNotExist=true 時已存在就丟 ConflictError */
+  async set(path, data, { merge = false, mustNotExist = false } = {}) {
+    await this.ready();
+    try { this.count(await this.setStmt(path, data, { merge, mustNotExist }).run()); }
+    catch (e) { if (mustNotExist && /UNIQUE|constraint/i.test(String(e.message || e))) throw new ConflictError('已存在'); throw e; }
+  }
+  setStmt(path, data, { merge = false, mustNotExist = false } = {}) {
+    const [c, id] = split(path);
+    const json = JSON.stringify(data);
+    if (mustNotExist) return this.db.prepare('INSERT INTO docs (col, id, data) VALUES (?1, ?2, ?3)').bind(c, id, json);
+    if (merge) return this.db.prepare('INSERT INTO docs (col, id, data) VALUES (?1, ?2, ?3) ON CONFLICT (col, id) DO UPDATE SET data = json_patch(docs.data, excluded.data)').bind(c, id, json);
+    return this.db.prepare('INSERT OR REPLACE INTO docs (col, id, data) VALUES (?1, ?2, ?3)').bind(c, id, json);
+  }
+
+  async del(path) {
+    await this.ready();
+    const [c, id] = split(path);
+    const stmts = [this.db.prepare('DELETE FROM docs WHERE col = ?1 AND id = ?2').bind(c, id)];
+    if (c === 'battles') stmts.push(this.db.prepare('DELETE FROM battle_players WHERE battle_id = ?1').bind(id));
+    (await this.db.batch(stmts)).forEach(r => this.count(r));
+  }
+
+  /**
+   * 查詢：filters 例如 [['className', '==', '一年一班']]、[['playerNos', 'array-contains', '11201']]
+   * 回傳 [{ id, ...欄位 }]
+   */
+  async query(col, filters = [], limit = 500) {
+    await this.ready();
+    checkCol(col);
+    const where = [`d.col = '${col}'`], args = [];
+    let from = 'docs d';
+    for (const [f, op, v] of filters) {
+      if (op === 'array-contains') {
+        if (col !== 'battles' || f !== 'playerNos') throw new Error('不支援的查詢');
+        from = 'battle_players bp JOIN docs d ON d.col = \'battles\' AND d.id = bp.battle_id';
+        args.push(v); where.push(`bp.student_no = ?${args.length}`);
+        continue;
+      }
+      if (!OPS[op]) throw new Error('不支援的查詢：' + op);
+      args.push(v); where.push(`json_extract(d.data, '$.${checkField(f)}') ${OPS[op]} ?${args.length}`);
+    }
+    args.push(Math.max(1, Math.min(10000, limit | 0)));
+    const sql = `SELECT d.id AS id, d.data AS data FROM ${from} WHERE ${where.join(' AND ')} LIMIT ?${args.length}`;
+    const r = this.count(await this.db.prepare(sql).bind(...args).all());
+    return r.results.map(x => ({ ...(parse(x.data) || {}), id: x.id }));
+  }
+
+  /** 批次寫入（同一批全部成功或全部失敗）：ops = [{ path, data, merge? } | { path, delete: true }] */
+  async batch(ops) {
+    await this.ready();
+    const stmts = [];
+    for (const o of ops) {
+      if (o.delete) {
+        const [c, id] = split(o.path);
+        stmts.push(this.db.prepare('DELETE FROM docs WHERE col = ?1 AND id = ?2').bind(c, id));
+      } else stmts.push(this.setStmt(o.path, o.data, { merge: !!o.merge }));
+    }
+    for (let i = 0; i < stmts.length; i += 200) (await this.db.batch(stmts.slice(i, i + 200))).forEach(r => this.count(r));
+  }
+
+  /** 累加計數：inc = { loginCount: 1 }，set = 一併更新的一般欄位 */
+  incStmt(path, inc, set = {}) {
+    const [c, id] = split(path);
+    const keys = Object.keys(inc).map(checkField);
+    Object.keys(set).forEach(checkField);
+    let expr = 'json_patch(docs.data, ?4)';
+    const args = [c, id, JSON.stringify({ ...set, ...inc }), JSON.stringify(set)];
+    for (const k of keys) {
+      args.push(Number(inc[k]) || 0);
+      expr = `json_set(${expr}, '$.${k}', coalesce(json_extract(docs.data, '$.${k}'), 0) + ?${args.length})`;
+    }
+    return this.db.prepare(`INSERT INTO docs (col, id, data) VALUES (?1, ?2, ?3) ON CONFLICT (col, id) DO UPDATE SET data = ${expr}`).bind(...args);
+  }
+  async increment(path, inc, set = {}) {
+    await this.ready();
+    this.count(await this.incStmt(path, inc, set).run());
+  }
+
+  /** 對戰結束：一次寫入整場紀錄＋每位學生的累計統計（電腦對手不算），同一批完成 */
+  async saveBattle(battleId, record) {
+    await this.ready();
+    const humans = record.players.filter(p => !p.ai);
+    const doc = { ...record, playerNos: humans.map(p => p.studentNo) };
+    const stmts = [this.setStmt(`battles/${battleId}`, doc)];
+    for (const p of humans) {
+      stmts.push(this.db.prepare('INSERT OR IGNORE INTO battle_players (student_no, battle_id) VALUES (?1, ?2)').bind(p.studentNo, battleId));
+      const mine = record.answers.filter(a => a.studentNo === p.studentNo);
+      const inc = { battles: 1, answered: mine.length, correct: mine.filter(a => a.correct).length, wins: p.result === 'win' ? 1 : 0, losses: p.result === 'lose' ? 1 : 0 };
+      for (let s = 1; s <= 5; s++) {
+        const m = mine.filter(a => a.star === s);
+        inc[`star${s}Answered`] = m.length; inc[`star${s}Correct`] = m.filter(a => a.correct).length;
+      }
+      inc.timeMs = mine.reduce((a, x) => a + (x.timeMs || 0), 0);
+      stmts.push(this.incStmt(`studentStats/${p.studentNo}`, inc, { studentNo: p.studentNo, name: p.name, className: p.className || '', lastBattleAt: record.endedAt || Date.now() }));
+    }
+    (await this.db.batch(stmts)).forEach(r => this.count(r));
+  }
+}
+
+async function setup(db, env) {
+  let ok = false;
+  try {
+    const r = await db.prepare("SELECT data FROM docs WHERE col = 'settings' AND id = '_schema'").all();
+    ok = r.results.length && parse(r.results[0].data)?.v === SCHEMA_VERSION;
+  } catch { ok = false; }
+  if (!ok) {
+    await db.batch(SCHEMA.map(s => db.prepare(s)));
+    await db.prepare("INSERT OR REPLACE INTO docs (col, id, data) VALUES ('settings', '_schema', ?1)").bind(JSON.stringify({ v: SCHEMA_VERSION })).run();
+  }
+  // 本機模擬測試：空的資料庫先放入示範資料
+  if (env.DATA_MODE === 'mock') {
+    const r = await db.prepare("SELECT count(*) AS n FROM docs WHERE col != 'settings' OR id != '_schema'").all();
+    if (!r.results[0].n) {
+      const stmts = [];
+      for (const [c, docs] of Object.entries(MOCK)) for (const [id, d] of Object.entries(docs)) {
+        stmts.push(db.prepare('INSERT OR REPLACE INTO docs (col, id, data) VALUES (?1, ?2, ?3)').bind(c, id, JSON.stringify(d)));
+      }
+      await db.batch(stmts);
+    }
+  }
+}

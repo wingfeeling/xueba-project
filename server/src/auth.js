@@ -1,4 +1,4 @@
-import { projectId } from './firestore.js';
+import { firebaseProjectId } from './fbconfig.js';
 // ─────────────────────────────────────────────────────────────
 // 驗證學生身分：檢查 Firebase Authentication 發的 ID Token（RS256）
 // AUTH_MODE=dev 時只接受「dev:學號」（本機模擬用），正式環境絕對不能開。
@@ -44,7 +44,7 @@ export async function verifyToken(token, env) {
   const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlDecode(s), new TextEncoder().encode(h + '.' + p));
   if (!ok) throw new Error('憑證簽章錯誤');
   const now = Math.floor(Date.now() / 1000);
-  const pid = projectId(env);
+  const pid = await firebaseProjectId(env);
   if (payload.aud !== pid || payload.iss !== `https://securetoken.google.com/${pid}`) throw new Error('憑證不屬於這個專案');
   if (!(payload.exp > now) || !(payload.iat <= now + 60) || !payload.sub) throw new Error('憑證已過期，請重新登入');
   return { uid: payload.sub, email: payload.email || '', emailVerified: payload.email_verified === true };
