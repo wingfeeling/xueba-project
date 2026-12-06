@@ -2,69 +2,84 @@
 
 把學生的段考成績變成戰鬥數值，答題出牌的校園卡牌對戰網站。
 
-## 目前版本：可試玩原型
-- 純前端（HTML / CSS / JavaScript 模組），不需要安裝任何套件。
-- 資料暫存在瀏覽器 `localStorage`（換電腦或清瀏覽器資料就會不見，可在「註冊組 › 資料」匯出備份）。
-- 對手目前為「電腦代打」或「同一台裝置雙人輪流」；跨裝置即時連線對戰在正式版加入。
+## 兩種模式
+| 模式 | 什麼時候 | 資料存在哪 | 登入 |
+|---|---|---|---|
+| 試玩模式 | `site-config.js` 的 firebase 設定是空的 | 這台電腦的瀏覽器 | 學號＋姓名；老師／註冊組選帳號 |
+| 正式模式 | 填好 `site-config.js` | 雲端（Firestore），經過伺服器存取 | 學校 Google 帳號 |
 
-### 本機啟動
-```bash
-python3 -m http.server 8080   # 然後開 http://localhost:8080
-```
+正式模式下，學生可以「🤖 對戰電腦」或「🌐 連線對戰（兩台裝置）」，兩種都在伺服器上判分，瀏覽器拿不到答案。
 
-### 試玩帳號
-| 身分 | 登入方式 |
-|---|---|
-| 學生 | 學號 `11201`、姓名 `陳冠宇`（其他見 samples/grades_sample.csv） |
-| 老師 | 「老師／註冊組」分頁選「王老師」 |
-| 註冊組 | 「老師／註冊組」分頁選「註冊組 陳組長」 |
+## 架設（不用安裝 Node.js）
+完整步驟見 **`deploy-guide.html`**（用瀏覽器打開）。摘要：
+1. GitHub 建立私有庫，用網頁上傳這個資料夾的所有檔案（確認有 `.assetsignore`）。
+2. Firebase：開啟 Google 登入、建立 Firestore（規則全部關閉，見 `firestore.rules`）、取得網頁設定值、下載服務帳戶金鑰。
+3. Cloudflare：Workers & Pages › 匯入 GitHub 存放庫。專案名稱 `xueba`、根目錄 `server`、建置指令 `npm run build:web`、部署指令 `npx wrangler deploy`。
+4. Cloudflare 設定變數和機密：`FIREBASE_SERVICE_ACCOUNT`（機密，金鑰 JSON 全文）、`ADMIN_EMAILS`（文字，第一位註冊組的信箱）。
+5. Firebase 授權網域加入網站網址；在 GitHub 網頁編輯 `site-config.js` 填入設定值。之後每次 Commit 都會自動部署。
 
-## 遊戲規則（已實作）
+## 遊戲規則
 | 項目 | 規則 |
 |---|---|
-| 血量 | 段考總成績 × 10（註冊組可調倍率） |
+| 血量 | 段考平均 × 10（最高 1,000）。成績檔有「平均」欄就用它；沒有就用「段考總成績 ÷ 科目數」（預設 5 科，可調） |
 | 攻擊力 | (國文 + 英文) ÷ 2 |
 | 防禦力 | 數學 × 0.5（可調） |
 | 卡牌 | 攻擊／防禦／技能，1～5 星，星級＝題目難度 |
 | 出牌 | 點卡 → 四選一題目 → 答對才發動，答錯卡牌失效 |
-| 攻擊 | 每回合限 1 張；傷害 = 攻擊力×攻擊星級 − 對方防禦力×對方防禦星級（沒出防禦＝0） |
+| 攻擊 | 每回合限 1 張；傷害 = 攻擊力×攻擊星級 − 對方防禦力×對方防禦星級 |
 | 防禦 | 擋下對手下一回合的攻擊 |
 | 技能 | 下一回合生效：增援（手牌+）、干擾（對手手牌−）、治癒、強化 |
-| 手牌 | 預設 7 張，技能影響後最少 3 張、最多 10 張（可調）；亂數抽牌，手上全是非攻擊牌時最後一張必為攻擊牌 |
-| 時間 | 按「回合結束」後，對手有 60 秒（可調），超時視同放棄攻擊 |
-| 看答案 | 每回合結束公布本回合題目的正確答案 5 秒（可調），之後才換對手 |
-| 賽後回顧 | 結算畫面可看本場所有作答：答對／答錯篩選、自己選的答案、正確答案、解析 |
+| 手牌 | 預設 7 張，技能影響後最少 3 張、最多 10 張（可調） |
+| 時間 | 每回合 60 秒（可調），超時視同放棄攻擊 |
+| 看答案 | 每回合結束公布本回合答案 5 秒（可調） |
+| 賽後回顧 | 本場所有作答：答對／答錯篩選、自己選的答案、正確答案、解析 |
 
-## 學習紀錄
-每筆都記在 `logs`：登入／登出、進入教室、對戰開始與結果、**每一題**（題目、科目、星級、卡牌種類、作答選項、正解、對錯、是否超時、作答毫秒數）。
-老師與註冊組可在「學習分析」依班級、教室篩選，看各星級正確率，點學生看完整歷程，並匯出 CSV。
+模擬 500 場（血量 = 平均 × 10）：平均約 12 回合、每人答約 13 題、約 7 分鐘。
 
 ## 匯入格式
-- 成績：`學號,姓名,班級,國文,英文,數學,段考總成績,考試名稱`（見 `samples/grades_sample.csv`）
+- 成績：`學號,姓名,班級,國文,英文,數學,段考總成績,平均,考試名稱,信箱`（見 `samples/grades_sample.csv`；段考總成績、平均、信箱可省略）
 - 題庫：`題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析`（見 `samples/questions_sample.csv`）
-- 可直接上傳 CSV（Excel 另存「CSV UTF-8」），或從 Excel 複製貼上。
+- 可上傳 CSV（Excel 另存「CSV UTF-8」），或從 Excel 複製貼上。
 
-## 正式上線架構（皆用免費方案起步）
-| 用途 | 服務 |
+## 身分判斷（正式模式）
+- 註冊組／老師：`staff/{學校信箱}`，註冊組在「老師帳號」頁新增；第一位註冊組由 Cloudflare 的 `ADMIN_EMAILS` 自動建立。
+- 學生：成績檔的「信箱」欄，或設定頁的「學生信箱格式」（例如 `^s(\d+)@abc\.tp\.edu\.tw$`），對應到學號後才能登入。
+
+## 資料夾
+| 位置 | 內容 |
 |---|---|
-| 程式碼 | GitHub 私有庫 |
-| 網站託管 | Cloudflare Pages（連 GitHub 自動部署） |
-| 登入 | Firebase Authentication（建議學校 Google 帳號） |
-| 資料庫＋即時對戰同步 | Cloud Firestore（規則見 `firestore.rules`） |
-| 伺服器端邏輯（防作弊判分） | Cloudflare Workers |
+| `index.html`、`js/`、`assets/`、`samples/` | 網站 |
+| `site-config.js` | 網站設定（在 GitHub 網頁上直接編輯） |
+| `js/repo.js` | 資料存取：試玩模式存瀏覽器、正式模式呼叫伺服器 API |
+| `js/formula.js` | 數值公式（網站與伺服器共用） |
+| `server/src/api.js` | 資料 API：成績、題庫、教室、帳號、設定、學習分析、備份 |
+| `server/src/identity.js` | 由登入帳號判斷身分 |
+| `server/src/lobby.js`、`battle.js` | 教室大廳、對戰房間（含電腦對手） |
+| `server/src/engine.js` | 對戰規則（伺服器版） |
+| `server/src/firestore.js` | 用服務帳戶讀寫 Firestore |
+| `server/test/` | 自動測試（開發者用） |
 
-> 為了防止學生從瀏覽器看到答案，正式版的「答案比對與傷害計算」要放在 Cloudflare Workers，前端只拿得到題目與選項。
+修改 `js/` 之後，Cloudflare 部署時會自動執行 `npm run build:web` 重新打包 `js/app.bundle.js`。
 
-### Firestore 資料結構
+## Firestore 資料結構（只有伺服器讀寫）
 ```
-users/{uid}          role, name, studentNo?, className?
-grades/{studentNo}   name, className, chinese, english, math, total, exam
-settings/game        hpMul, defMul, handSize, handMin, handMax, turnSeconds, revealSeconds
-banks/{bankId}       name, subject, ownerId  └ questions/{qid}  text, options[4], star, subject（答案另存於 Worker 可讀的私有集合）
-rooms/{roomId}       code, name, bankId, ownerId
-battles/{battleId}   playerUids[2], state（回合、血量、手牌數、計時起點）
-logs/{logId}         uid, type, ts, roomId, questionId, star, cardType, chosen, correct, timeMs …
+settings/game            hpMul, subjectCount, defMul, handSize, handMin, handMax, turnSeconds, revealSeconds, classes[], studentEmailPattern
+staff/{信箱}             role(admin|teacher), name
+grades/{學號}            name, className, chinese, english, math, total, avg, exam, email
+studentEmails/{信箱}     studentNo
+users/{uid}              role: student, studentNo（第一次登入時自動建立）
+banks/{id}               name, subject, ownerId, ownerName, count, stars[5]（不含題目）
+bankSecrets/{id}         questions[{id,text,options,answer,star,subject,explain}]
+rooms/{6 位數編號}       name, bankId, bankName, ownerId, ownerName
+battles/{id}             mode(ai|online), roomCode, players[], playerNos[], answers[每一題], turns, winner, endedAt…
+studentStats/{學號}      battles, wins, losses, answered, correct, star1Answered…star5Correct, loginCount, lastLoginAt
+logs/{id}                type(login|enter_room), ts, studentNo, roomCode…
 ```
 
-### 免費額度提醒
-Firestore 免費版每日約 5 萬次讀取、2 萬次寫入。全校同時大量對戰時，即時同步與作答紀錄可能超過，屆時需升級 Blaze（依用量付費），會先評估再決定。
+## 開發者：本機模擬測試（需要 Node.js，一般使用者不需要）
+```bash
+cd server && npm install
+npm test                 # 啟動本機伺服器 → 連線對戰 28 項 ＋ 資料 API 與對戰電腦 42 項
+npm run dev              # 然後開 http://127.0.0.1:8787/?server=same-origin&auth=dev
+                         # 模擬登入：學號 11201、11202…；註冊組 admin；老師 teacher
+```

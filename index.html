@@ -18,6 +18,8 @@
 <main id="app"></main>
 <div id="modal-root"></div>
 <div id="toast-root"></div>
-<script type="module" src="js/app.js"></script>
+<!-- 由 js/app.js 打包而成（改了 js/ 之後執行：cd server && npm run build:web） -->
+<script src="site-config.js?v=4"></script>
+<script src="js/app.bundle.js?v=4"></script>
 </body>
 </html>

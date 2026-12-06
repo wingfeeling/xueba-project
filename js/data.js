@@ -4,17 +4,14 @@
 // 正式版：把這個檔案的函式換成 Firebase Firestore 呼叫即可（介面相同）。
 // ─────────────────────────────────────────────────────────────
 
+import { local, sandboxed } from './store.js';
+import { showText } from './dialog.js';
+import { DEFAULT_SETTINGS, statsOf as statsFormula, avgOf } from './formula.js';
+export { avgOf };
+
 const KEY = 'xueba_db_v1';
 
-export const DEFAULT_SETTINGS = {
-  hpMul: 10,        // 血量 = 段考總成績 × hpMul
-  defMul: 0.5,      // 防禦力 = 數學 × defMul
-  handSize: 7,      // 預設手牌
-  handMin: 3,       // 技能影響後的手牌下限
-  handMax: 10,      // 技能影響後的手牌上限
-  turnSeconds: 60,  // 每回合秒數
-  revealSeconds: 5, // 回合結束後看答案的秒數
-};
+export { DEFAULT_SETTINGS };
 
 let db = null;
 
@@ -28,7 +25,7 @@ export function esc(s) {
 
 export function getDB() {
   if (db) return db;
-  try { db = JSON.parse(localStorage.getItem(KEY)); } catch (e) { db = null; }
+  try { db = JSON.parse(local.getItem(KEY)); } catch (e) { db = null; }
   if (!db || !db.version) { db = seedDB(); save(); }
   db.settings = { ...DEFAULT_SETTINGS, ...(db.settings || {}) };
   // v2：手牌上限由 9 改為 10，並新增「回合結束看答案秒數」
@@ -36,24 +33,23 @@ export function getDB() {
     if (db.settings.handMax === 9) db.settings.handMax = 10;
     db.settingsRev = 2; save();
   }
+  // v3：血量改為「段考平均 × 10」
+  if (db.settingsRev < 3) { db.settings.hpMul = 10; db.settings.subjectCount = db.settings.subjectCount || 5; db.settingsRev = 3; save(); }
   return db;
 }
 
 export function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(db)); }
-  catch (e) { alert('瀏覽器儲存空間已滿，請到「註冊組 › 資料備份」匯出紀錄後再清除。'); }
+  try { local.setItem(KEY, JSON.stringify(db)); }
+  catch (e) { window.dispatchEvent(new CustomEvent('xueba-storage-full')); }
 }
 
 export function resetDemo() { db = seedDB(); save(); }
 
+/** 用備份檔取代全部資料 */
+export function replaceDB(obj) { db = obj; db.settings = { ...DEFAULT_SETTINGS, ...(db.settings || {}) }; save(); }
+
 // ── 數值公式 ───────────────────────────────────────────────
-export function statsOf(stu, s = getDB().settings) {
-  return {
-    hp: Math.round(Number(stu.total) * s.hpMul),
-    atk: Math.round((Number(stu.chinese) + Number(stu.english)) / 2),
-    def: Math.round(Number(stu.math) * s.defMul),
-  };
-}
+export function statsOf(stu, s = getDB().settings) { return statsFormula(stu, s); }
 
 export function findStudent(no) {
   return getDB().students.find(s => String(s.studentNo) === String(no).trim());
@@ -105,31 +101,45 @@ const GRADE_ALIASES = {
   english: ['英文', '英語', 'english'],
   math: ['數學', 'math'],
   total: ['段考總成績', '總成績', '總分', 'total'],
+  avg: ['平均', '段考平均', '平均成績', '平均分數', '總平均', 'avg', 'average'],
+  email: ['信箱', '電子郵件', 'email', 'e-mail', '學校信箱'],
   exam: ['考試', '考試名稱', '段考', 'exam'],
 };
 
-export function importGrades(text) {
+/** 解析成績 CSV（不存檔），回傳 { records, errors } */
+export function parseGrades(text) {
   const rows = parseCSV(text);
-  if (rows.length < 2) return { added: 0, updated: 0, errors: ['檔案沒有資料列'] };
+  if (rows.length < 2) return { records: [], errors: ['檔案沒有資料列'] };
   const ix = mapHeaders(rows[0], GRADE_ALIASES);
   const need = ['studentNo', 'name', 'chinese', 'english', 'math'];
   const miss = need.filter(k => ix[k] === undefined);
-  if (miss.length) return { added: 0, updated: 0, errors: ['缺少欄位：' + miss.map(k => ({ studentNo: '學號', name: '姓名', chinese: '國文', english: '英文', math: '數學' }[k])).join('、')] };
-  const d = getDB(); let added = 0, updated = 0; const errors = [];
+  if (miss.length) return { records: [], errors: ['缺少欄位：' + miss.map(k => ({ studentNo: '學號', name: '姓名', chinese: '國文', english: '英文', math: '數學' }[k])).join('、')] };
+  const records = [], errors = [];
   rows.slice(1).forEach((r, n) => {
     const get = k => ix[k] === undefined ? '' : String(r[ix[k]] ?? '').trim();
     const rec = {
       studentNo: get('studentNo'), name: get('name'), className: get('className'),
       chinese: Number(get('chinese')), english: Number(get('english')), math: Number(get('math')),
-      total: get('total') === '' ? NaN : Number(get('total')), exam: get('exam'), updatedAt: Date.now(),
+      total: get('total') === '' ? null : Number(get('total')), avg: get('avg') === '' ? null : Number(get('avg')),
+      exam: get('exam'), email: get('email').toLowerCase(), updatedAt: Date.now(),
     };
     if (!rec.studentNo || !rec.name) { errors.push(`第 ${n + 2} 列：學號或姓名空白`); return; }
     if ([rec.chinese, rec.english, rec.math].some(isNaN)) { errors.push(`第 ${n + 2} 列：成績不是數字`); return; }
-    if (isNaN(rec.total)) rec.total = rec.chinese + rec.english + rec.math;
+    if (rec.total !== null && isNaN(rec.total)) { errors.push(`第 ${n + 2} 列：總成績不是數字`); return; }
+    if (rec.avg !== null && isNaN(rec.avg)) { errors.push(`第 ${n + 2} 列：平均不是數字`); return; }
+    records.push(rec);
+  });
+  return { records, errors };
+}
+
+export function importGrades(text) {
+  const { records, errors } = parseGrades(text);
+  const d = getDB(); let added = 0, updated = 0;
+  for (const rec of records) {
     const old = d.students.findIndex(s => s.studentNo === rec.studentNo);
     if (old >= 0) { d.students[old] = { ...d.students[old], ...rec }; updated++; }
     else { d.students.push(rec); added++; }
-  });
+  }
   save();
   return { added, updated, errors };
 }
@@ -202,6 +212,7 @@ export function addLog(type, user, data = {}) {
 }
 
 export function downloadFile(name, content, mime = 'text/csv;charset=utf-8') {
+  if (sandboxed) return showText(name, String(content).replace(/^\ufeff/, ''));
   const blob = new Blob([content], { type: mime });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;

@@ -409,6 +409,24 @@ body[data-view="battle"] #topbar { display: none; }
 .result { max-height: calc(100vh - 2em); overflow-y: auto; }
 @media (max-width: 600px) { .rv-opts { grid-template-columns: 1fr; } .reveal, .review { padding: 1em; } }
 
+/* ── 連線對戰 ── */
+.lobby-status { margin: .2em 0 .8em; padding: .55em .8em; border-radius: 10px; background: rgba(76, 201, 240, .1); border: 1px solid rgba(76, 201, 240, .35); font-size: .9rem; font-weight: 700; }
+.online-dot { color: var(--ok); }
+.challenge-msg { font-size: 1.1rem; text-align: center; margin: .6em 0 1.2em; }
+.online-wait { max-width: 420px; margin: 18vh auto; text-align: center; }
+.spinner { width: 46px; height: 46px; margin: .4em auto 1em; border-radius: 50%; border: 4px solid rgba(255,255,255,.15); border-top-color: var(--gold); animation: spin 1s linear infinite; }
+.net-status { position: sticky; top: 0; z-index: 45; margin-bottom: .6em; padding: .55em .9em; border-radius: 10px; background: rgba(255, 159, 28, .18); border: 1px solid var(--gold2); font-weight: 900; text-align: center; }
+.opt.picked { border-color: var(--gold); background: rgba(255, 210, 63, .15); }
+
+/* ── 網頁內確認框 ── */
+.dlg-back { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 1em; background: rgba(4, 3, 14, .7); backdrop-filter: blur(4px); animation: fade .15s; }
+.dlg { width: min(440px, 100%); padding: 1.3em 1.4em; border-radius: 18px; background: #1b1446; border: 2px solid var(--line); box-shadow: 0 30px 80px #000; animation: pop .25s cubic-bezier(.3,1.6,.6,1); }
+.dlg-title { margin: 0 0 .5em; }
+.dlg-msg { font-size: 1.05rem; font-weight: 700; margin: .2em 0 1.2em; line-height: 1.6; } .dlg-msg.small { font-size: .88rem; font-weight: 400; color: var(--dim); margin-bottom: .7em; }
+.dlg-btns { display: flex; gap: .6em; justify-content: flex-end; }
+.dlg-text { width: 100%; height: 220px; margin-bottom: 1em; border-radius: 10px; border: 1px solid var(--line); background: rgba(0,0,0,.3); color: var(--text); font: .8rem/1.5 ui-monospace, monospace; padding: .6em; }
+.warn-note { color: var(--gold) !important; }
+
 @media (max-width: 860px) {
   .room-grid, .player-hero { grid-template-columns: 1fr; }
   .player-hero { text-align: center; justify-items: center; }
@@ -438,3 +456,12 @@ body[data-view="battle"] #topbar { display: none; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 .sec-head select { width: auto; min-width: 140px; }
 .b-head .btn, .end-turn { white-space: nowrap; }
+
+/* ── v4：正式（雲端）模式 ── */
+.loading-box { text-align: center; padding: 2.2em 1em; color: var(--dim); }
+.ai-box { margin: 1em 0; padding: 1.1em 1.2em; border-radius: 14px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.08); }
+.ai-box p { margin: 0 0 1em; color: var(--dim); }
+.list-note { grid-column: 1 / -1; margin: 0 0 .4em; }
+.formula.sub { margin-top: -.3em; font-size: .92em; color: var(--dim); }
+.formula.sub input { width: 70px; }
+label input[name="studentEmailPattern"] { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

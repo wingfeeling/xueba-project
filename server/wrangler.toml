@@ -1,0 +1,33 @@
+# 學霸 XUEBA 伺服器（Cloudflare Workers ＋ Durable Objects，免費方案可用）
+# 部署方式：Cloudflare 連結 GitHub，推送後自動部署（根目錄 server、建置指令 npm run build:web、部署指令 npx wrangler deploy）
+# 這個名稱要和 Cloudflare 上的專案名稱一樣
+name = "xueba"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# 在 Cloudflare 網頁上設定的變數，自動部署時保留，不會被清掉
+keep_vars = true
+
+# 網站本身（上一層資料夾的 index.html、js、assets…）也由同一個 Worker 提供，
+# 靜態檔案的請求不算進每日請求額度。不公開的檔案（server 資料夾等）列在 ../.assetsignore
+[assets]
+directory = ".."
+not_found_handling = "404-page"
+
+# 正式環境的設定都在 Cloudflare 網頁：Workers & Pages › xueba › 設定 › 變數和機密
+#   FIREBASE_SERVICE_ACCOUNT（機密）：Firebase 服務帳戶金鑰 JSON 的完整內容
+#   ADMIN_EMAILS（文字）：第一位註冊組的學校信箱（多位用逗號分隔）
+# 機密絕對不要寫在這個檔案裡。
+
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
+[[durable_objects.bindings]]
+name = "BATTLE"
+class_name = "BattleRoom"
+
+# 免費方案只能用 SQLite 型的 Durable Objects
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Lobby", "BattleRoom"]

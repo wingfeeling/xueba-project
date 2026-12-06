@@ -1,0 +1,296 @@
+// ─────────────────────────────────────────────────────────────
+// 對戰房間（每場對戰一個）：雙方用 WebSocket 連進來，所有判分與計算都在這裡。
+// 省寫入的設計：
+//   • 對戰狀態只存在房間自己的儲存空間（每次作答／換回合寫 1 筆），不碰 Firestore
+//   • 「點開題目的時間」記在 WebSocket 附帶資料，不寫儲存
+//   • 計時不用鬧鐘：由雙方畫面在時間到時通知，伺服器用自己的時鐘確認
+//   • 對戰結束才把整場紀錄一次寫進 Firestore（3 筆寫入）
+// ─────────────────────────────────────────────────────────────
+import { DurableObject } from 'cloudflare:workers';
+import * as E from './engine.js';
+import { Store } from './firestore.js';
+
+const SAFETY_ALARM_MS = 30 * 60_000;   // 每 30 分鐘檢查一次是否有人離線不回來
+const CLEANUP_MS = 10 * 60_000;        // 結束 10 分鐘後清掉房間資料
+
+export class BattleRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.g = null; this.meta = null; this.qmap = null; this.record = null;
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+  }
+
+  async load() {
+    if (this.g) return true;
+    const m = await this.ctx.storage.get(['g', 'meta', 'bank']);
+    if (!m.get('g')) return false;
+    this.g = m.get('g'); this.meta = m.get('meta');
+    this.qmap = new Map(m.get('bank').map(q => [q.id, q]));
+    return true;
+  }
+  save() { this.g.rows = (this.g.rows || 0) + 1; return this.ctx.storage.put('g', this.g); }   // rows：房間儲存的寫入次數（估算額度用）
+
+  /**
+   * 建立對戰（讀 Firestore 3～4 次：設定、題庫、學生成績）
+   *   連線對戰：由教室大廳呼叫，players 是兩位學生
+   *   對戰電腦：由 /api/battle/ai 呼叫，players 只有一位學生，ai=true；電腦對手的數值和學生本人一樣
+   */
+  async init({ battleId, room, players, ai = false }) {
+    if (await this.load()) throw new Error('房間已存在');
+    const store = new Store(this.env);
+    const [settings, bank, ...grades] = await Promise.all([
+      store.get('settings/game'),
+      store.get(`bankSecrets/${room.bankId}`),
+      ...players.map(p => store.get(`grades/${p.studentNo}`)),
+    ]);
+    if (!bank?.questions?.length) throw new Error('這個教室的題庫沒有題目');
+    grades.forEach((gr, i) => { if (!gr) throw new Error(`找不到 ${players[i].name} 的成績`); });
+    const now = Date.now();
+    if (ai) { players = [players[0], { uid: 'ai', studentNo: 'AI', name: '電腦對手', className: '', ai: true }]; grades.push(grades[0]); }
+    this.qmap = new Map(bank.questions.map(q => [q.id, q]));
+    this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, className: p.className, ai: !!p.ai })) };
+    this.g = E.createGame({
+      players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i] })),
+      bank, settings: settings || {}, now,
+    });
+    this.g.aiIndex = ai ? 1 : -1;
+    // 開局給雙方 15 秒連線的時間
+    this.g.deadline = now + 15_000 + this.g.S.turnSeconds * 1000;
+    this.g.rows = 4;   // 下面這次 put 有 3 個鍵＋1 個鬧鐘
+    await this.ctx.storage.put({ g: this.g, meta: this.meta, bank: bank.questions });
+    if (ai) await this.armAI(now + 4000);
+    else await this.ctx.storage.setAlarm(now + SAFETY_ALARM_MS);
+    return { ok: true };
+  }
+
+  async fetch(req) {
+    const user = JSON.parse(decodeURIComponent(req.headers.get('x-xueba-user')));
+    if (!(await this.load())) return new Response('找不到這場對戰', { status: 404 });
+    const pi = this.meta.players.findIndex(p => p.uid === user.uid);
+    if (pi < 0) return new Response('你不是這場對戰的玩家', { status: 403 });
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, ['p' + pi]);
+    server.serializeAttachment({ pi, open: null });
+    const now = Date.now();
+    server.send(JSON.stringify({ t: 'state', view: E.viewFor(this.g, this.qmap, pi, now), room: this.meta.room, mode: this.meta.mode || 'online', online: this.online(), review: this.g.over ? this.review() : undefined }));
+    this.notifyPresence();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  online(except) {
+    const on = [false, false];
+    for (const ws of this.ctx.getWebSockets()) if (ws !== except) { const a = ws.deserializeAttachment(); if (a) on[a.pi] = true; }
+    if (this.g?.aiIndex >= 0) on[this.g.aiIndex] = true;   // 電腦對手永遠在線
+    return on;
+  }
+  get isAI() { return this.g?.aiIndex >= 0; }
+  notifyPresence(except) {
+    const msg = JSON.stringify({ t: 'presence', online: this.online(except) });
+    for (const ws of this.ctx.getWebSockets()) if (ws !== except) try { ws.send(msg); } catch { }
+  }
+  review() { return this.g.history.map(h => E.reviewItem(h, this.qmap)); }
+
+  broadcast(events) {
+    const now = Date.now();
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment();
+      try {
+        ws.send(JSON.stringify({ t: 'update', events, view: E.viewFor(this.g, this.qmap, a.pi, now), review: this.g.over ? this.review() : undefined }));
+      } catch { }
+    }
+  }
+  clearOpen(pi) {
+    for (const ws of this.ctx.getWebSockets('p' + pi)) {
+      const a = ws.deserializeAttachment(); if (a.open) ws.serializeAttachment({ ...a, open: null });
+    }
+  }
+  openOf(pi) {
+    for (const ws of this.ctx.getWebSockets('p' + pi)) { const a = ws.deserializeAttachment(); if (a.open) return a.open; }
+    return null;
+  }
+
+  async webSocketMessage(ws, raw) {
+    if (typeof raw !== 'string' || raw.length > 1000) return;
+    let m; try { m = JSON.parse(raw); } catch { return; }
+    if (!(await this.load())) return;
+    const a = ws.deserializeAttachment(); const pi = a.pi; const g = this.g;
+    const now = Date.now();
+    const reply = o => ws.send(JSON.stringify(o));
+    try {
+      switch (m.t) {
+        case 'sync':
+          return reply({ t: 'state', view: E.viewFor(g, this.qmap, pi, now), online: this.online(), review: g.over ? this.review() : undefined });
+
+        case 'open': {     // 點開卡牌：只記時間，不寫儲存
+          const c = E.openCard(g, pi, String(m.card), now);
+          ws.serializeAttachment({ ...a, open: { card: c.id, at: now } });
+          const pub = E.publicCard(c, this.qmap);
+          for (const o of this.ctx.getWebSockets('p' + (1 - pi))) try { o.send(JSON.stringify({ t: 'oppOpen', card: pub })); } catch { }
+          return reply({ t: 'opened', card: c.id });
+        }
+        case 'cancel':
+          ws.serializeAttachment({ ...a, open: null });
+          for (const o of this.ctx.getWebSockets('p' + (1 - pi))) try { o.send(JSON.stringify({ t: 'oppCancel' })); } catch { }
+          return;
+
+        case 'answer': {
+          const op = a.open && a.open.card === String(m.card) ? a.open : null;
+          if (!op) return reply({ t: 'error', code: 'not_open', msg: '請先點開這張卡牌' });
+          const events = E.answerCard(g, this.qmap, pi, op.card, Number(m.k), op.at, now);
+          this.clearOpen(pi);
+          g.missed = [0, 0];
+          await this.save();
+          this.broadcast(events);
+          if (g.over) await this.finalize();
+          return;
+        }
+        case 'end': {
+          const events = E.endTurn(g, this.qmap, pi, 'end', now);
+          this.clearOpen(pi);
+          await this.save();
+          this.broadcast(events);
+          if (this.isAI) await this.armAI();
+          return;
+        }
+        case 'tick': {     // 任一方回報「時間到了」→ 伺服器自己確認
+          if (g.over || now < g.deadline) return reply({ t: 'state', view: E.viewFor(g, this.qmap, pi, now), online: this.online() });
+          if (this.isAI && g.turn === g.aiIndex) return;   // 電腦的回合由伺服器自己推進
+          return this.doTimeout(now);
+        }
+        case 'quit':
+          E.forfeit(g, pi, 'quit', now);
+          await this.save();
+          this.broadcast([{ e: 'quit', pi }]);
+          return this.finalize();
+      }
+    } catch (e) {
+      if (e instanceof E.GameError) return reply({ t: 'error', code: e.code, msg: e.message });
+      console.error(e);
+      return reply({ t: 'error', code: 'server', msg: '伺服器發生錯誤' });
+    }
+  }
+
+  /** 時間到：開著的題目記為未作答，換下一位；不在線上的一方連續兩回合超時 → 判定離線落敗 */
+  async doTimeout(now) {
+    const g = this.g, cur = g.turn;
+    const op = this.openOf(cur);
+    if (op) E.recordTimeout(g, this.qmap, cur, op.card, op.at, now);
+    this.clearOpen(cur);
+    g.missed = g.missed || [0, 0];
+    if (!this.online()[cur]) g.missed[cur]++;
+    const events = E.endTurn(g, this.qmap, cur, 'timeout', now);
+    if (g.missed[cur] >= 2) E.forfeit(g, cur, 'abandon', now);
+    await this.save();
+    this.broadcast(events);
+    if (g.over) return this.finalize();
+    if (this.isAI) await this.armAI();
+  }
+
+  // ── 電腦對手（只在對戰電腦時使用）──
+  /** 設定下一次鬧鐘：輪到電腦 → 公布答案後開始出牌；輪到學生 → 時間到時由伺服器判定超時 */
+  armAI(at) {
+    const g = this.g, now = Date.now();
+    if (g.over) return;
+    if (at === undefined) at = g.turn === g.aiIndex ? Math.max(now, g.revealUntil) + 1200 : g.deadline + 2500;
+    g.rows = (g.rows || 0) + 1;   // 設定鬧鐘也算 1 筆寫入
+    return this.ctx.storage.setAlarm(at);
+  }
+
+  /** 電腦出一步：每次鬧鐘只做一個動作（翻開一張牌／作答／結束回合），學生的畫面才看得到過程 */
+  async aiStep(now) {
+    const g = this.g, ai = g.aiIndex, p = g.P[ai];
+    if (now < g.revealUntil) return this.armAI(g.revealUntil + 1200);
+    if (g.aiOpen) {
+      const c = p.hand.find(x => x.id === g.aiOpen.card), q = c && this.qmap.get(c.qid);
+      const at = g.aiOpen.at; g.aiOpen = null;
+      if (c && q) {
+        const prob = Math.max(0.3, Math.min(0.95, 0.92 - 0.11 * (c.star - 1) + (p.atk - 75) / 300));
+        const wrong = [0, 1, 2, 3].filter(k => k !== q.answer);
+        const chosen = Math.random() < prob ? q.answer : wrong[Math.floor(Math.random() * 3)];
+        const events = E.answerCard(g, this.qmap, ai, c.id, chosen, at, now);
+        await this.save();
+        this.broadcast(events);
+        if (g.over) return this.finalize();
+        return this.armAI(now + 1600);
+      }
+    }
+    if (g.aiPlanTurn !== g.turnNo) {   // 每回合開始時決定要出哪幾張
+      const plan = [];
+      const def = p.hand.filter(c => c.type === 'def').sort((a, b) => b.star - a.star)[0];
+      if (def && Math.random() < 0.75) plan.push(def.id);
+      const sk = p.hand.find(c => c.type === 'skl');
+      if (sk && Math.random() < 0.6) plan.push(sk.id);
+      const atks = p.hand.filter(c => c.type === 'atk').sort((a, b) => b.star - a.star);
+      if (atks.length) plan.push((Math.random() < 0.6 ? atks[0] : atks[Math.floor(Math.random() * atks.length)]).id);
+      g.aiPlan = plan; g.aiPlanTurn = g.turnNo;
+    }
+    while (g.aiPlan.length) {
+      const id = g.aiPlan.shift();
+      const c = p.hand.find(x => x.id === id);
+      if (!c || (c.type === 'atk' && g.attackUsed)) continue;
+      g.aiOpen = { card: c.id, at: now };   // 翻牌只記在記憶體（省寫入）；幾秒後的鬧鐘接著作答
+      const pub = JSON.stringify({ t: 'oppOpen', card: E.publicCard(c, this.qmap) });
+      for (const ws of this.ctx.getWebSockets()) try { ws.send(pub); } catch { }
+      return this.armAI(now + 1800 + Math.floor(Math.random() * 1700));
+    }
+    const events = E.endTurn(g, this.qmap, ai, 'end', now);
+    await this.save();
+    this.broadcast(events);
+    return this.armAI();
+  }
+
+
+  async webSocketClose(ws, code) {
+    try { ws.close(code === 1005 ? 1000 : code, 'bye'); } catch { }
+    this.notifyPresence(ws);
+  }
+  async webSocketError(ws) { this.notifyPresence(ws); }
+
+  /** 對戰結束：整場紀錄一次寫入 Firestore；失敗就由鬧鐘重試 */
+  async finalize() {
+    const g = this.g;
+    if (g.exported) return;
+    this.record = E.exportRecord(g, this.qmap, { battleId: this.meta.battleId, mode: this.meta.mode || 'online', roomCode: this.meta.room.code, roomName: this.meta.room.name, bankId: this.meta.room.bankId });
+    try {
+      await new Store(this.env).saveBattle(this.meta.battleId, this.record);
+      g.exported = true;
+      g.rows = (g.rows || 0) + 1;
+      await this.save();
+      await this.ctx.storage.setAlarm(Date.now() + CLEANUP_MS);
+    } catch (e) {
+      console.error('saveBattle failed', e);
+      g.exportTries = (g.exportTries || 0) + 1;
+      await this.save();
+      await this.ctx.storage.setAlarm(Date.now() + 60_000 * Math.min(30, g.exportTries));
+    }
+  }
+
+  async alarm() {
+    if (!(await this.load())) return;
+    const g = this.g, now = Date.now();
+    if (g.over) {
+      if (!g.exported && (g.exportTries || 0) < 20) return this.finalize();
+      // 紀錄已存好：清掉房間資料，不佔空間
+      for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'room closed'); } catch { }
+      await this.ctx.storage.deleteAll();
+      this.g = null;
+      return;
+    }
+    if (this.isAI) {
+      if (g.turn === g.aiIndex) return this.aiStep(now);
+      if (now >= g.deadline) return this.doTimeout(now);
+      return this.armAI();
+    }
+    const on = this.online();
+    if (!on[0] && !on[1]) { g.over = true; g.winner = -1; g.endReason = 'abandon'; g.endedAt = now; }
+    else if (!on[0] || !on[1]) E.forfeit(g, on[0] ? 1 : 0, 'abandon', now);
+    else { await this.ctx.storage.setAlarm(now + SAFETY_ALARM_MS); return; }
+    await this.save();
+    this.broadcast([{ e: 'abandon' }]);
+    await this.finalize();
+  }
+
+  /** 本機模擬測試用：取出寫進資料庫的紀錄 */
+  async devRecord() { return this.record && { ...this.record, _rows: this.g?.rows }; }
+}

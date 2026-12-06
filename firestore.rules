@@ -1,51 +1,12 @@
 rules_version = '2';
-// 學霸 XUEBA — Firestore 安全規則（正式版用）
-// 角色存在 users/{uid}.role：student / teacher / admin
+// 學霸 XUEBA — Firestore 安全規則
+// 網站的瀏覽器一律不直接讀寫資料庫：老師、註冊組、學生的資料都經過 Cloudflare 上的伺服器，
+// 伺服器用服務帳戶存取（不受這份規則限制），並自己檢查每個人的身分與權限。
+// 所以這裡全部關閉：就算有人拿到網頁上的 Firebase 設定，也讀不到、改不了任何資料。
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() { return request.auth != null; }
-    function role() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role; }
-    function isAdmin() { return signedIn() && role() == 'admin'; }
-    function isStaff() { return signedIn() && (role() == 'teacher' || role() == 'admin'); }
-
-    // 帳號：本人可讀；只有註冊組可建立／修改角色
-    match /users/{uid} {
-      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
-      allow write: if isAdmin();
-    }
-    // 成績：學生只能讀自己的；註冊組可匯入
-    match /grades/{studentNo} {
-      allow read: if isStaff() || (signedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.studentNo == studentNo);
-      allow write: if isAdmin();
-    }
-    // 數值設定
-    match /settings/{doc} {
-      allow read: if signedIn();
-      allow write: if isAdmin();
-    }
-    // 題庫：老師可建立，只能改自己的
-    match /banks/{bankId} {
-      allow read: if signedIn();
-      allow create: if isStaff() && request.resource.data.ownerId == request.auth.uid;
-      allow update, delete: if isAdmin() || (isStaff() && resource.data.ownerId == request.auth.uid);
-    }
-    // 教室
-    match /rooms/{roomId} {
-      allow read: if signedIn();
-      allow create: if isStaff() && request.resource.data.ownerId == request.auth.uid;
-      allow update, delete: if isAdmin() || (isStaff() && resource.data.ownerId == request.auth.uid);
-    }
-    // 即時對戰（雙人連線）：只有對戰雙方可寫
-    match /battles/{battleId} {
-      allow read: if signedIn();
-      allow create: if signedIn();
-      allow update: if signedIn() && request.auth.uid in resource.data.playerUids;
-    }
-    // 學習紀錄：只能新增「自己的」紀錄，不能修改或刪除；老師／註冊組可讀
-    match /logs/{logId} {
-      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
-      allow read: if isStaff() || (signedIn() && resource.data.uid == request.auth.uid);
-      allow update, delete: if false;
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
