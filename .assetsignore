@@ -1,0 +1,9 @@
+server
+README.md
+firestore.rules
+.assetsignore
+.gitignore
+.git
+.github
+node_modules
+*.zip
