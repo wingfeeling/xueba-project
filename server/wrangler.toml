@@ -20,8 +20,8 @@ not_found_handling = "404-page"
 # 把它的「資料庫 ID」填到下面 database_id（把 # 拿掉），再 Commit。
 [[d1_databases]]
 binding = "DB"
-database_name = "xueba-project"
-# database_id = "6c4e8809-fb04-4cd8-8b9e-25011893277e"
+database_name = "xueba-db"
+# database_id = "貼上資料庫 ID"
 
 # 正式環境只需要在 Cloudflare 網頁設定一個變數：Workers & Pages › xueba › 設定 › 變數和機密
 #   ADMIN_EMAILS（文字）：第一位註冊組的學校信箱（多位用逗號分隔）
