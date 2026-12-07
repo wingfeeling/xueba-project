@@ -10,9 +10,9 @@ window.XUEBA_CONFIG = {
   // Firebase 主控台 › 專案設定（齒輪）› 一般 › 你的應用程式 › SDK 設定和配置
   // 這組值本來就會公開在網頁上，不是密碼
   firebase: {
-    apiKey: '',
-    authDomain: '',
-    projectId: '',
-    appId: '',
+    apiKey: "AIzaSyCYqVvb_5dJSsST7e9HJTIo6RTrXLRBCjQ",
+  authDomain: "xueba-d82f4.firebaseapp.com",
+  projectId: "xueba-d82f4",
+    appId: "1:1055335998555:web:56a16e6e73d88d6d584b7e",
   },
 };
