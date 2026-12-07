@@ -79,9 +79,8 @@ label > input, label > select, label > textarea { margin-top: .35em; }
 .hero-logo { text-align: center; }
 .hero-logo h1 { position: relative; font: 900 clamp(4.5rem, 14vw, 8rem)/1 var(--font); margin: 0; letter-spacing: .08em;
   background: linear-gradient(180deg, #fffbe0 10%, var(--gold) 45%, var(--gold2) 70%, #c2410c); -webkit-background-clip: text; background-clip: text; color: transparent;
-  filter: drop-shadow(0 6px 0 #5a2200) drop-shadow(0 0 30px rgba(255, 159, 28, .55)); animation: float 4s ease-in-out infinite; }
+  filter: drop-shadow(0 6px 0 #5a2200) drop-shadow(0 0 30px rgba(255, 159, 28, .55)); }
 .hero-logo p { font: 1rem var(--disp); color: var(--dim); letter-spacing: .1em; margin: .8em 0 0; }
-@keyframes float { 50% { transform: translateY(-8px); } }
 .login-box { width: min(420px, 92vw); }
 .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: .4em; margin-bottom: 1.2em; background: rgba(0,0,0,.25); padding: .3em; border-radius: 12px; }
 .tabs button { font: 900 .95rem var(--font); color: var(--dim); background: none; border: 0; padding: .65em; border-radius: 9px; cursor: pointer; }
@@ -110,8 +109,11 @@ label > input, label > select, label > textarea { margin-top: .35em; }
 .card .c-foot { position: absolute; left: 0; right: 0; bottom: 9px; text-align: center; font-size: .7rem; font-weight: 900; letter-spacing: .05em; text-shadow: 0 1px 2px #000; }
 .card.s4 { box-shadow: 0 0 0 2px #ffe37a, 0 0 0 5px rgba(0,0,0,.5), 0 0 18px rgba(255, 210, 63, .45), 0 10px 24px rgba(0,0,0,.5); }
 .card.s5 { box-shadow: 0 0 0 2px #fff6c2, 0 0 0 5px #b8860b, 0 0 26px rgba(255, 210, 63, .8), 0 10px 24px rgba(0,0,0,.5); }
-.card.s5::after { content: ""; position: absolute; inset: -50%; background: linear-gradient(115deg, transparent 40%, rgba(255,255,255,.55) 50%, transparent 60%); animation: holo 3s linear infinite; pointer-events: none; }
-@keyframes holo { from { transform: translateX(-60%); } to { transform: translateX(60%); } }
+/* 五星卡：一道光從左掃到右、完全離開卡面後停一下再掃，不會跳回 */
+.card.s5::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 45%; z-index: 1; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.45) 50%, transparent);
+  transform: translateX(-200%) skewX(-20deg); animation: holo 3.6s ease-in-out infinite; }
+@keyframes holo { 0% { transform: translateX(-200%) skewX(-20deg); } 45%, 100% { transform: translateX(330%) skewX(-20deg); } }
 .card.big { width: 180px; height: 256px; }
 .card.big .c-type { width: 46px; height: 46px; font-size: 1.5rem; }
 .card.big .c-star { font-size: .85rem; top: 14px; right: 12px; }
