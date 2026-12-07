@@ -38,26 +38,35 @@ export class BattleRoom extends DurableObject {
   async init({ battleId, room, players, ai = false }) {
     if (await this.load()) throw new Error('房間已存在');
     const store = new Store(this.env);
-    const [settings, bank, ...grades] = await Promise.all([
-      store.get('settings/game'),
-      store.get(`bankSecrets/${room.bankId}`),
-      ...players.map(p => store.get(`grades/${p.studentNo}`)),
+    const ids = room.bankIds || [];
+    const [settings, banks, ...grades] = await Promise.all([
+      store.get(`settings/${room.schoolId}`),
+      store.getMany('bankSecrets', ids),
+      ...players.map(p => store.get(`grades/${room.schoolId}|${p.studentNo}`)),
     ]);
-    if (!bank?.questions?.length) throw new Error('這個教室的題庫沒有題目');
-    grades.forEach((gr, i) => { if (!gr) throw new Error(`找不到 ${players[i].name} 的成績`); });
+    // 多個題庫合在一起出題（題目編號前面加上題庫編號，避免重複）
+    const questions = [];
+    for (const id of ids) {
+      const b = banks.get(id);
+      if (b && b.schoolId === room.schoolId) for (const q of b.questions || []) questions.push({ ...q, id: `${id}:${q.id}` });
+    }
+    if (!questions.length) throw new Error('這個教室的題庫沒有題目');
+    // 題目太多時隨機取 2,500 題（房間儲存每筆上限 2 MB）
+    while (questions.length > 2500) questions.splice(Math.floor(Math.random() * questions.length), 1);
+    grades.forEach((gr, i) => { if (!gr) throw new Error(`找不到 ${players[i].display || players[i].name} 的成績`); });
     const now = Date.now();
-    if (ai) { players = [players[0], { uid: 'ai', studentNo: 'AI', name: '電腦對手', className: '', ai: true }]; grades.push(grades[0]); }
-    this.qmap = new Map(bank.questions.map(q => [q.id, q]));
-    this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, className: p.className, ai: !!p.ai })) };
+    if (ai) { players = [players[0], { uid: 'ai', studentNo: 'AI', name: '電腦對手', display: '電腦對手', className: '', photo: '', ai: true }]; grades.push(grades[0]); }
+    this.qmap = new Map(questions.map(q => [q.id, q]));
+    this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className, ai: !!p.ai })) };
     this.g = E.createGame({
       players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i] })),
-      bank, settings: settings || {}, now,
+      bank: { questions }, settings: settings || {}, now,
     });
     this.g.aiIndex = ai ? 1 : -1;
     // 開局給雙方 15 秒連線的時間
     this.g.deadline = now + 15_000 + this.g.S.turnSeconds * 1000;
     this.g.rows = 4;   // 下面這次 put 有 3 個鍵＋1 個鬧鐘
-    await this.ctx.storage.put({ g: this.g, meta: this.meta, bank: bank.questions });
+    await this.ctx.storage.put({ g: this.g, meta: this.meta, bank: questions });
     if (ai) await this.armAI(now + 4000);
     else await this.ctx.storage.setAlarm(now + SAFETY_ALARM_MS);
     return { ok: true };
@@ -205,7 +214,7 @@ export class BattleRoom extends DurableObject {
       const c = p.hand.find(x => x.id === g.aiOpen.card), q = c && this.qmap.get(c.qid);
       const at = g.aiOpen.at; g.aiOpen = null;
       if (c && q) {
-        const prob = Math.max(0.3, Math.min(0.95, 0.92 - 0.11 * (c.star - 1) + (p.atk - 75) / 300));
+        const prob = Math.max(0.3, Math.min(0.95, 0.92 - 0.11 * (c.star - 1) + (p.atk - 75) / 300));   // 電腦答對機率：題目越難越低
         const wrong = [0, 1, 2, 3].filter(k => k !== q.answer);
         const chosen = Math.random() < prob ? q.answer : wrong[Math.floor(Math.random() * 3)];
         const events = E.answerCard(g, this.qmap, ai, c.id, chosen, at, now);
@@ -251,7 +260,7 @@ export class BattleRoom extends DurableObject {
   async finalize() {
     const g = this.g;
     if (g.exported) return;
-    this.record = E.exportRecord(g, this.qmap, { battleId: this.meta.battleId, mode: this.meta.mode || 'online', roomCode: this.meta.room.code, roomName: this.meta.room.name, bankId: this.meta.room.bankId });
+    this.record = E.exportRecord(g, this.qmap, { battleId: this.meta.battleId, schoolId: this.meta.room.schoolId, mode: this.meta.mode || 'online', roomCode: this.meta.room.code, roomName: this.meta.room.name, bankIds: this.meta.room.bankIds || [] });
     try {
       await new Store(this.env).saveBattle(this.meta.battleId, this.record);
       g.exported = true;

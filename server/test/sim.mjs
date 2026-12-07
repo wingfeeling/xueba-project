@@ -39,36 +39,73 @@ function connect(path, token) {
     };
   });
 }
-const has = (o, key) => JSON.stringify(o).includes(`"${key}"`);
+const has = (o, key) => JSON.stringify(o).includes(`"${key}":`);
+
+async function call(method, path, body, token) {
+  const r = await fetch(`${BASE}/api/${path}`, { method, headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  return { status: r.status, ...(await r.json().catch(() => ({}))) };
+}
+const SETUP = process.env.SETUP_CODE || 'dev-setup-code-for-local-test';
+/** 先登入、再把初始密碼改成自己的密碼，回傳新的登入憑證 */
+async function firstLogin(school, user, code, pw) {
+  const r = await call('POST', 'auth/login', { school, username: user, password: code });
+  return (await call('POST', 'me/password', { password: pw }, r.token)).token;
+}
+
+console.log('▶ 0. 準備：學校、註冊組、學生、題庫、教室');
+if ((await call('GET', 'setup')).needed) await call('POST', 'setup', { code: SETUP, username: 'boss', password: 'boss-pass-1' });
+const SUPER = (await call('POST', 'auth/login', { school: '', username: 'boss', password: 'boss-pass-1' })).token;
+const sch = 'sim' + Date.now().toString(36).slice(-5);
+const reg = (await call('POST', 'schools', { code: sch, name: '模擬高中', regUsername: 'reg', regName: '註冊組' }, SUPER)).registrar;
+const REG = await firstLogin(sch, 'reg', reg.code, 'reg-pass-1');
+await call('PUT', 'settings', { hpMul: 10, subjectCount: 5, defMul: 0.5, handSize: 7, handMin: 3, handMax: 10, turnSeconds: 20, revealSeconds: 2 }, REG);
+const imp = await call('POST', 'grades', { records: [
+  { studentNo: '11201', name: '陳冠宇', className: '一年一班', chinese: 82, english: 76, math: 91, total: 412 },
+  { studentNo: '11202', name: '林欣妤', className: '一年一班', chinese: 90, english: 95, math: 64, total: 430 },
+  { studentNo: '11203', name: '王小明', className: '一年二班', chinese: 70, english: 70, math: 70, total: 350 },
+] }, REG);
+const code = Object.fromEntries(imp.created.map(x => [x.studentNo, x.code]));
+const TK = {};
+for (const no of ['11201', '11202', '11203']) TK[no] = await firstLogin(sch, no, code[no], 'stu-pass-' + no);
+const qs = Array.from({ length: 40 }, (_, i) => ({ text: `第 ${i + 1} 題：${i} + 1 = ?`, options: [String(i + 1), String(i + 2), String(i), String(i + 3)], answer: 0, star: (i % 5) + 1, subject: '數學' }));
+const bank = (await call('POST', 'banks', { name: '模擬題庫', questions: qs }, REG)).bank;
+const room = (await call('POST', 'rooms', { name: '一年級綜合擂台', bankIds: [bank.id] }, REG)).room;
+ok(room?.code && Object.keys(TK).length === 3, `建立教室 #${room?.code}，3 位學生已登入`);
+const ROOM = '/ws/lobby/' + room.code;
 
 console.log('▶ 1. 伺服器與登入驗證');
 const h = await (await fetch(BASE + '/health')).json();
 ok(h.ok && h.mode === 'dev', '伺服器在線（模擬模式）');
-try { await connect('/ws/lobby/520001', ''); ok(false, '沒有登入應被拒絕'); } catch (e) { ok(/401/.test(e.message), '沒有登入憑證 → 拒絕（401）'); }
+try { await connect(ROOM, ''); ok(false, '沒有登入應被拒絕'); } catch (e) { ok(/401/.test(e.message), '沒有登入憑證 → 拒絕（401）'); }
+try { await connect(ROOM, REG); ok(false, '註冊組不能進對戰大廳'); } catch (e) { ok(/403/.test(e.message), '老師／註冊組不能進對戰大廳（403）'); }
 
 console.log('▶ 2. 教室大廳：上線、挑戰、接受');
-const A = await connect('/ws/lobby/520001', 'dev:11201');
-const B = await connect('/ws/lobby/520001', 'dev:11202');
+const A = await connect(ROOM, TK['11201']);
+const B = await connect(ROOM, TK['11202']);
 const hello = await A.wait(m => m.t === 'hello');
 ok(hello.room.name === '一年級綜合擂台', '進入教室「一年級綜合擂台」');
 const pres = await A.wait(m => m.t === 'presence' && m.online.length === 2);
-ok(pres.online.map(x => x.name).sort().join() === ['陳冠宇', '林欣妤'].sort().join(), '線上名單看得到兩位同學');
-A.send({ t: 'challenge', to: '11202' });
+ok(pres.online.map(x => x.name).sort().join() === ['陳○宇', '林○妤'].sort().join(), '線上名單看得到兩位同學（名字第二個字是 ○）');
+ok(!JSON.stringify(pres).includes('11202') && !JSON.stringify(pres).includes('林欣妤'), '線上名單沒有學號和完整姓名');
+const bUid = pres.online.find(x => x.name === '林○妤').uid;
+A.send({ t: 'challenge', to: bUid });
 const ch = await B.wait(m => m.t === 'challenged');
-ok(ch.from.name === '陳冠宇', '林欣妤收到陳冠宇的挑戰');
-B.send({ t: 'accept', from: '11201' });
+ok(ch.from.name === '陳○宇', '林○妤收到陳○宇的挑戰');
+B.send({ t: 'accept', from: ch.from.uid });
 const [sa, sb] = await Promise.all([A.wait(m => m.t === 'start'), B.wait(m => m.t === 'start')]);
 ok(sa.battleId && sa.battleId === sb.battleId, '雙方拿到同一個對戰房間');
 const battleId = sa.battleId;
 
 console.log('▶ 3. 進入對戰房間');
-try { await connect('/ws/battle/' + battleId, 'dev:11203'); ok(false, '非玩家應被拒絕'); } catch (e) { ok(/403/.test(e.message), '不是這場的同學連不進來（403）'); }
-const P = [await connect('/ws/battle/' + battleId, 'dev:11201'), await connect('/ws/battle/' + battleId, 'dev:11202')];
+try { await connect('/ws/battle/' + battleId, TK['11203']); ok(false, '非玩家應被拒絕'); } catch (e) { ok(/403/.test(e.message), '不是這場的同學連不進來（403）'); }
+const P = [await connect('/ws/battle/' + battleId, TK['11201']), await connect('/ws/battle/' + battleId, TK['11202'])];
 await Promise.all(P.map(p => p.wait(m => m.t === 'state')));
 ok(P[0].view.me === 0 && P[1].view.me === 1, '雙方各自拿到自己的畫面');
 ok(P[0].view.P[0].hand.length === 7 && P[0].view.P[1].hand === undefined, '自己看得到 7 張手牌，看不到對方的牌');
 ok(!has(P[0].view, 'answer') && !has(P[1].view, 'answer'), '送到瀏覽器的題目裡沒有答案');
-ok(P[0].view.P[0].hp === 824 && P[0].view.P[0].atk === 79 && P[0].view.P[0].def === 46, '數值照公式：陳冠宇 平均 412÷5=82.4，HP 82.4×10 = 824、攻 (82+76)÷2=79、防 91×0.5=46');
+const p0 = P[0].view.P[0];
+ok(p0.hpLv === 9 && p0.atkLv === 8 && p0.defLv === 10 && p0.hpPct === 100, '等級照分數：平均 82.4 → 血 Lv.9、(82+76)÷2=79 → 攻 Lv.8、數學 91 → 防 Lv.10');
+ok(!has(P[0].view, 'hp') && !has(P[0].view, 'atk') && !has(P[0].view, 'def') && !has(P[0].view, 'dmgDealt'), '畫面資料裡沒有血量、攻擊、防禦、傷害的數字');
 
 console.log('▶ 4. 出牌規則');
 let me = P[0].view.turn, cur = P[me], other = P[1 - me];
@@ -86,6 +123,7 @@ cur.send({ t: 'answer', card: atks[0].id, k: 1 });
 const up = await cur.wait(m => m.t === 'update');
 const ev = up.events.find(e => e.e === 'card');
 ok(ev && typeof ev.answer === 'number', `作答後公布結果（${ev.ok ? '答對' : '答錯'}，正解 ${'ABCD'[ev.answer]}）`);
+ok(ev.dmg === undefined && ev.atk === undefined && ev.block === undefined, '攻擊結果沒有傷害數字');
 const atk2 = cur.view.P[me].hand.find(c => c.type === 'atk');
 if (atk2) {
   cur.send({ t: 'open', card: atk2.id });
@@ -139,7 +177,8 @@ while (!P[0].view.over && rounds < 300) {
   if (!c.view.over) { const re = await c.req({ t: 'end' }, m => m.t === 'update' || m.t === 'error'); if (re.t === 'error') console.log('    end error', re); }
 }
 const v = P[0].view;
-ok(v.over && v.winner >= 0, `第 ${v.turnNo} 回合分出勝負：${v.P[v.winner]?.name} 獲勝（HP ${v.P[0].hp} vs ${v.P[1].hp}）`);
+ok(v.over && v.winner >= 0, `第 ${v.turnNo} 回合分出勝負：${v.P[v.winner]?.name} 獲勝（血量 ${v.P[0].hpPct}% vs ${v.P[1].hpPct}%）`);
+ok(v.log.every(l => !/\d{2,}/.test(l.text)), '對戰紀錄文字裡沒有傷害或血量數字');
 await sleep(300);
 ok(Array.isArray(P[0].review) && P[0].review.length === v.P[0].answered + v.P[1].answered, `結算可回顧全場 ${P[0].review.length} 題（含答案）`);
 

@@ -4,18 +4,18 @@
 //
 // 資料表：
 //   docs(col, id, data)          一筆資料一列，data 是 JSON；col 是種類（grades、rooms、battles…）
-//   battle_players(student_no, battle_id)   查「某位學生打過的對戰」用
+//   battle_players(student_no, battle_id)   查「某位學生打過的對戰」用（student_no 存「學校代碼|學號」）
+// 多校共用一個資料庫：每筆資料都記著 schoolId，伺服器每次讀寫都檢查是不是同一間學校。
 // 查詢常用的欄位都有索引（只建在該種類上），讀取時只掃描符合的列，省 D1 的「讀取列數」額度。
 // 資料表第一次執行時自動建立，不需要在主控台執行任何 SQL。
-// DATA_MODE=mock（本機模擬測試）時，空的資料庫會先放入示範資料。
 // ─────────────────────────────────────────────────────────────
-import { MOCK } from './mockdata.js';
-
-const SCHEMA_VERSION = 1;
-export const COLS = ['settings', 'staff', 'grades', 'studentEmails', 'users', 'banks', 'bankSecrets', 'rooms', 'battles', 'studentStats', 'logs'];
+const SCHEMA_VERSION = 2;
+export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'rooms', 'battles', 'studentStats', 'logs'];
 const INDEXES = [
-  ['rooms', 'ownerId'], ['rooms', 'name'], ['grades', 'className'], ['studentStats', 'className'],
-  ['battles', 'endedAt'], ['battles', 'roomCode'], ['logs', 'studentNo'],
+  ['accounts', 'schoolId'], ['accounts', 'classKey'],
+  ['rooms', 'ownerId'], ['rooms', 'schoolId'], ['rooms', 'name'], ['banks', 'schoolId'],
+  ['grades', 'classKey'], ['studentStats', 'classKey'],
+  ['battles', 'endedAt'], ['battles', 'roomCode'], ['logs', 'sk'],
 ];
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (col, id)) WITHOUT ROWID',
@@ -104,7 +104,25 @@ export class Store {
     return r.results.map(x => ({ ...(parse(x.data) || {}), id: x.id }));
   }
 
-  /** 批次寫入（同一批全部成功或全部失敗）：ops = [{ path, data, merge? } | { path, delete: true }] */
+  /** 一次讀多筆（同一種類）：回傳 Map(id → 資料) */
+  async getMany(col, ids) {
+    await this.ready();
+    checkCol(col);
+    const out = new Map();
+    const list = [...new Set(ids.map(String))];
+    for (let i = 0; i < list.length; i += 90) {
+      const part = list.slice(i, i + 90);
+      const ph = part.map((_, k) => `?${k + 2}`).join(',');
+      const r = this.count(await this.db.prepare(`SELECT id, data FROM docs WHERE col = ?1 AND id IN (${ph})`).bind(col, ...part).all());
+      for (const x of r.results) out.set(x.id, parse(x.data));
+    }
+    return out;
+  }
+
+  /**
+   * 批次寫入（同一批全部成功或全部失敗）：ops = [{ path, data, merge?, mustNotExist? } | { path, delete: true }]
+   * 有 mustNotExist 的資料已經存在時，整批都不寫入並丟出 ConflictError
+   */
   async batch(ops) {
     await this.ready();
     const stmts = [];
@@ -112,9 +130,14 @@ export class Store {
       if (o.delete) {
         const [c, id] = split(o.path);
         stmts.push(this.db.prepare('DELETE FROM docs WHERE col = ?1 AND id = ?2').bind(c, id));
-      } else stmts.push(this.setStmt(o.path, o.data, { merge: !!o.merge }));
+      } else stmts.push(this.setStmt(o.path, o.data, { merge: !!o.merge, mustNotExist: !!o.mustNotExist }));
     }
-    for (let i = 0; i < stmts.length; i += 200) (await this.db.batch(stmts.slice(i, i + 200))).forEach(r => this.count(r));
+    try {
+      for (let i = 0; i < stmts.length; i += 200) (await this.db.batch(stmts.slice(i, i + 200))).forEach(r => this.count(r));
+    } catch (e) {
+      if (/UNIQUE|constraint/i.test(String(e.message || e))) throw new ConflictError('已存在');
+      throw e;
+    }
   }
 
   /** 累加計數：inc = { loginCount: 1 }，set = 一併更新的一般欄位 */
@@ -139,10 +162,11 @@ export class Store {
   async saveBattle(battleId, record) {
     await this.ready();
     const humans = record.players.filter(p => !p.ai);
-    const doc = { ...record, playerNos: humans.map(p => p.studentNo) };
+    const doc = { ...record, playerNos: humans.map(p => `${record.schoolId}|${p.studentNo}`) };
     const stmts = [this.setStmt(`battles/${battleId}`, doc)];
     for (const p of humans) {
-      stmts.push(this.db.prepare('INSERT OR IGNORE INTO battle_players (student_no, battle_id) VALUES (?1, ?2)').bind(p.studentNo, battleId));
+      const sk = `${record.schoolId}|${p.studentNo}`;
+      stmts.push(this.db.prepare('INSERT OR IGNORE INTO battle_players (student_no, battle_id) VALUES (?1, ?2)').bind(sk, battleId));
       const mine = record.answers.filter(a => a.studentNo === p.studentNo);
       const inc = { battles: 1, answered: mine.length, correct: mine.filter(a => a.correct).length, wins: p.result === 'win' ? 1 : 0, losses: p.result === 'lose' ? 1 : 0 };
       for (let s = 1; s <= 5; s++) {
@@ -150,7 +174,7 @@ export class Store {
         inc[`star${s}Answered`] = m.length; inc[`star${s}Correct`] = m.filter(a => a.correct).length;
       }
       inc.timeMs = mine.reduce((a, x) => a + (x.timeMs || 0), 0);
-      stmts.push(this.incStmt(`studentStats/${p.studentNo}`, inc, { studentNo: p.studentNo, name: p.name, className: p.className || '', lastBattleAt: record.endedAt || Date.now() }));
+      stmts.push(this.incStmt(`studentStats/${sk}`, inc, { schoolId: record.schoolId, studentNo: p.studentNo, name: p.name, className: p.className || '', classKey: `${record.schoolId}|${p.className || ''}`, lastBattleAt: record.endedAt || Date.now() }));
     }
     (await this.db.batch(stmts)).forEach(r => this.count(r));
   }
@@ -165,16 +189,5 @@ async function setup(db, env) {
   if (!ok) {
     await db.batch(SCHEMA.map(s => db.prepare(s)));
     await db.prepare("INSERT OR REPLACE INTO docs (col, id, data) VALUES ('settings', '_schema', ?1)").bind(JSON.stringify({ v: SCHEMA_VERSION })).run();
-  }
-  // 本機模擬測試：空的資料庫先放入示範資料
-  if (env.DATA_MODE === 'mock') {
-    const r = await db.prepare("SELECT count(*) AS n FROM docs WHERE col != 'settings' OR id != '_schema'").all();
-    if (!r.results[0].n) {
-      const stmts = [];
-      for (const [c, docs] of Object.entries(MOCK)) for (const [id, d] of Object.entries(docs)) {
-        stmts.push(db.prepare('INSERT OR REPLACE INTO docs (col, id, data) VALUES (?1, ?2, ?3)').bind(c, id, JSON.stringify(d)));
-      }
-      await db.batch(stmts);
-    }
   }
 }

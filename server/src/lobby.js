@@ -4,8 +4,11 @@
 // ─────────────────────────────────────────────────────────────
 import { DurableObject } from 'cloudflare:workers';
 import { Store } from './db.js';
+import { roomForBattle } from './api.js';
 
 const CHALLENGE_TTL = 60_000;
+/** 給其他同學看的資料：暱稱（或遮住第二個字的姓名）、班級、頭像，不給學號和真實姓名 */
+const pub = u => ({ uid: u.uid, name: u.display, className: u.className, photo: u.photo || '' });
 
 export class Lobby extends DurableObject {
   constructor(ctx, env) {
@@ -19,7 +22,7 @@ export class Lobby extends DurableObject {
   async loadRoom(code) {
     if (this.room && this.roomAt > Date.now() - 10 * 60_000) return this.room;
     const r = await new Store(this.env).get(`rooms/${code}`);
-    this.room = r ? { id: code, code, name: r.name, bankId: r.bankId } : null;
+    this.room = r ? roomForBattle(code, r) : null;
     this.roomAt = Date.now();
     return this.room;
   }
@@ -28,12 +31,12 @@ export class Lobby extends DurableObject {
     const user = JSON.parse(decodeURIComponent(req.headers.get('x-xueba-user')));
     const code = new URL(req.url).pathname.split('/').pop();
     const room = await this.loadRoom(code);
-    if (!room) return new Response('找不到這個教室', { status: 404 });
+    if (!room || room.schoolId !== user.schoolId) return new Response('找不到這個教室', { status: 404 });
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    this.ctx.acceptWebSocket(server, [user.studentNo]);
+    this.ctx.acceptWebSocket(server, [user.uid]);
     server.serializeAttachment({ user, challenging: null, at: 0 });
-    server.send(JSON.stringify({ t: 'hello', me: user, room: { code: room.code, name: room.name } }));
+    server.send(JSON.stringify({ t: 'hello', me: pub(user), room: { code: room.code, name: room.name } }));
     this.broadcastPresence();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -43,7 +46,7 @@ export class Lobby extends DurableObject {
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === except) continue;
       const a = ws.deserializeAttachment();
-      if (a?.user && !seen.has(a.user.studentNo)) seen.set(a.user.studentNo, { studentNo: a.user.studentNo, name: a.user.name, className: a.user.className });
+      if (a?.user && !seen.has(a.user.uid)) seen.set(a.user.uid, pub(a.user));
     }
     return [...seen.values()];
   }
@@ -51,9 +54,9 @@ export class Lobby extends DurableObject {
     const msg = JSON.stringify({ t: 'presence', online: this.online(except) });
     for (const ws of this.ctx.getWebSockets()) if (ws !== except) try { ws.send(msg); } catch { }
   }
-  sendTo(studentNo, obj) {
+  sendTo(uid, obj) {
     const msg = JSON.stringify(obj); let n = 0;
-    for (const ws of this.ctx.getWebSockets(studentNo)) { try { ws.send(msg); n++; } catch { } }
+    for (const ws of this.ctx.getWebSockets(uid)) { try { ws.send(msg); n++; } catch { } }
     return n;
   }
 
@@ -65,25 +68,25 @@ export class Lobby extends DurableObject {
 
     if (m.t === 'challenge') {
       const to = String(m.to || '');
-      if (to === me.studentNo) return ws.send(JSON.stringify({ t: 'error', msg: '不能挑戰自己' }));
-      const n = this.sendTo(to, { t: 'challenged', from: { studentNo: me.studentNo, name: me.name, className: me.className } });
+      if (to === me.uid) return ws.send(JSON.stringify({ t: 'error', msg: '不能挑戰自己' }));
+      const n = this.sendTo(to, { t: 'challenged', from: pub(me) });
       if (!n) return ws.send(JSON.stringify({ t: 'error', msg: '對方已經不在線上' }));
       ws.serializeAttachment({ ...a, challenging: to, at: now });
       ws.send(JSON.stringify({ t: 'challenge_sent', to }));
     }
     else if (m.t === 'cancel') {
-      if (a.challenging) this.sendTo(a.challenging, { t: 'challenge_cancelled', from: me.studentNo });
+      if (a.challenging) this.sendTo(a.challenging, { t: 'challenge_cancelled', from: me.uid });
       ws.serializeAttachment({ ...a, challenging: null });
     }
     else if (m.t === 'decline') {
-      this.sendTo(String(m.from), { t: 'declined', by: { studentNo: me.studentNo, name: me.name } });
+      this.sendTo(String(m.from), { t: 'declined', by: pub(me) });
     }
     else if (m.t === 'accept') {
       const from = String(m.from || '');
       // 確認對方真的有向我發出、而且還沒過期的挑戰
       const src = this.ctx.getWebSockets(from).find(s => {
         const x = s.deserializeAttachment();
-        return x.challenging === me.studentNo && now - x.at < CHALLENGE_TTL;
+        return x.challenging === me.uid && now - x.at < CHALLENGE_TTL;
       });
       if (!src) return ws.send(JSON.stringify({ t: 'error', msg: '這個挑戰已經失效' }));
       const sa = src.deserializeAttachment();
@@ -96,14 +99,14 @@ export class Lobby extends DurableObject {
         const msg = JSON.stringify({ t: 'error', msg: '開房失敗：' + (e.message || e) });
         ws.send(msg); src.send(msg); return;
       }
-      const start = { t: 'start', battleId, players: [sa.user.name, me.name] };
-      this.sendTo(from, start); this.sendTo(me.studentNo, start);
+      const start = { t: 'start', battleId };
+      this.sendTo(from, start); this.sendTo(me.uid, start);
     }
   }
 
   async webSocketClose(ws, code) {
     const a = ws.deserializeAttachment();
-    if (a?.challenging) this.sendTo(a.challenging, { t: 'challenge_cancelled', from: a.user.studentNo });
+    if (a?.challenging) this.sendTo(a.challenging, { t: 'challenge_cancelled', from: a.user.uid });
     try { ws.close(code === 1005 ? 1000 : code, 'bye'); } catch { }
     this.broadcastPresence(ws);
   }

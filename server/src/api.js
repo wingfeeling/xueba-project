@@ -1,31 +1,38 @@
 // ─────────────────────────────────────────────────────────────
-// 網站的資料 API（/api/...）：老師、註冊組、學生都經過這裡讀寫資料庫
-// 每個請求都要帶 Firebase 登入憑證（Authorization: Bearer …），伺服器驗證後依身分決定能做什麼。
+// 網站的資料 API（/api/...）
+//   不用登入：/api/setup（第一次架設建立超級管理員）、/api/auth/login、/api/auth/google
+//   其他都要帶登入憑證（Authorization: Bearer …），伺服器依身分決定能做什麼：
+//     super   超級管理員：建立學校、管理各校註冊組帳號
+//     admin   註冊組：管理自己學校的老師、學生帳號、成績、數值設定
+//     teacher 老師：教室、題庫、學習分析
+//     student 學生：對戰
+//   每筆資料都記著 schoolId，只能讀寫自己學校的資料。
 // ─────────────────────────────────────────────────────────────
-import { verifyToken } from './auth.js';
+import { verifyGoogleToken } from './auth.js';
 import { Store, ConflictError } from './db.js';
-import { whoami, forgetIdentities } from './identity.js';
-import { DEFAULT_SETTINGS, statsOf } from '../../js/formula.js';
+import { currentUser, createSession, dropSession, forgetSessions, meOf, maskName } from './session.js';
+import { hashPassword, checkPassword, codeMaker, passwordProblem, safeEqual } from './crypto.js';
+import { DEFAULT_SETTINGS, statsOf, levelsOf, avgOf, formulaText } from './formula.js';
 
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = msg => { throw new HttpError(400, msg); };
+const deny = msg => { throw new HttpError(403, msg); };
+const notFound = msg => { throw new HttpError(404, msg); };
 const str = (v, max = 200) => String(v ?? '').trim().slice(0, max);
 const isNum = v => v !== '' && v !== null && v !== undefined && Number.isFinite(Number(v));
-const newId = p => p + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const newId = p => p + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
 const DAY = 86400_000;
+const EMAIL = /^[^@\s/|]+@[^@\s/|]+\.[^@\s/|]+$/;
+const USERNAME = /^[a-z0-9][a-z0-9._-]{1,31}$/;
+const SCHOOL = /^[a-z0-9]{2,16}$/;
+const LOCK_AFTER = 8, LOCK_MS = 10 * 60_000;
+const HIGH = '\uf8ff';
 
 /** 主程式：回傳 Response */
 export async function handleApi(req, env, url, cors) {
   const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...cors } });
   const store = new Store(env);
   try {
-    const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-    let who;
-    try { who = await verifyToken(token, env); } catch (e) { throw new HttpError(401, e.message); }
-    const me = await whoami(who, env, store);
-    if (!me) throw new HttpError(403, who.email
-      ? `這個帳號（${who.email}）不是本校的學生或老師。學生請用學校帳號登入；如果確定是學校帳號，請註冊組確認成績檔的學號或信箱。`
-      : '找不到這個帳號的身分，請用學校帳號登入');
     let body = {};
     if (req.method !== 'GET' && req.method !== 'DELETE') {
       const raw = await req.text();
@@ -33,78 +40,388 @@ export async function handleApi(req, env, url, cors) {
       if (raw.trim()) { try { body = JSON.parse(raw); } catch { bad('資料格式錯誤'); } }
     }
     const parts = url.pathname.split('/').filter(Boolean).slice(1).map(decodeURIComponent);   // 去掉 'api'
-    const out = await route(req.method, parts, url.searchParams, body, me, env, store);
-    if (out instanceof Response) return out;
+    const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+
+    // 不用登入的功能
+    const pub = await publicRoute(req.method, parts, body, env, store);
+    if (pub) return json(pub);
+
+    const me = await currentUser(store, token);
+    if (!me) throw new HttpError(401, '登入已過期，請重新登入');
+    // 還在用初始密碼：只能改密碼、綁定 Gmail、登出
+    if (me.mustChange && !['GET me', 'POST me/password', 'POST me/google', 'POST auth/logout'].includes(`${req.method} ${parts.join('/')}`)) {
+      deny('請先設定自己的密碼');
+    }
+    const out = await route(req.method, parts, url.searchParams, body, me, env, store, token);
     return json({ ...out, _usage: { reads: store.reads, writes: store.writes } });
   } catch (e) {
     if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    if (e instanceof ConflictError) return json({ error: '資料已存在，請換一個' }, 409);
     console.error(e);
     return json({ error: '伺服器發生錯誤：' + (e.message || e) }, 500);
   }
 }
 
-const staffOnly = me => { if (me.role !== 'teacher' && me.role !== 'admin') throw new HttpError(403, '只有老師或註冊組可以使用'); };
-const adminOnly = me => { if (me.role !== 'admin') throw new HttpError(403, '只有註冊組可以使用'); };
-const studentOnly = me => { if (me.role !== 'student') throw new HttpError(403, '只有學生可以使用'); };
-const canEdit = (me, doc) => me.role === 'admin' || doc.ownerId === me.uid;
-
-async function settingsOf(store) {
-  const s = await store.get('settings/game') || {};
-  return { ...DEFAULT_SETTINGS, ...s, classes: s.classes || [], studentEmailPattern: s.studentEmailPattern || '' };
+// ── 不用登入：架設、登入 ─────────────────────────────────────
+const setupTries = { n: 0, at: 0 };
+function checkSetupCode(env, code) {
+  if (!env.SETUP_CODE) bad('伺服器還沒設定 SETUP_CODE（Cloudflare › 設定 › 變數和機密）');
+  if (Date.now() - setupTries.at > 10 * 60_000) { setupTries.n = 0; setupTries.at = Date.now(); }
+  if (++setupTries.n > 10) deny('嘗試太多次，請 10 分鐘後再試');
+  if (!safeEqual(str(code, 200), String(env.SETUP_CODE))) deny('安裝碼不正確');
 }
 
-async function route(method, [a, b, c, d], q, body, me, env, store) {
-  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'import', 'ai']);
-  const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
-  switch (M) {
-    // ── 共用 ──
-    case 'GET me': {
-      const settings = await settingsOf(store);
-      if (me.role !== 'student') return { me, settings };
-      const [grade, stats] = await Promise.all([store.get(`grades/${me.studentNo}`), store.get(`studentStats/${me.studentNo}`)]);
-      return { me, settings, grade, stats: stats || {} };
+async function publicRoute(method, parts, body, env, store) {
+  const M = method + ' ' + parts.join('/');
+  if (M === 'GET setup') {
+    const s = await store.get('settings/_super');
+    return { needed: !s, ready: !!env.SETUP_CODE };
+  }
+  if (M === 'POST setup') {   // 第一次架設：建立超級管理員
+    checkSetupCode(env, body.code);
+    if (await store.get('settings/_super')) deny('已經建立過超級管理員；忘記密碼請用「重設超級管理員密碼」');
+    const username = str(body.username, 32).toLowerCase(), name = str(body.name, 30) || '超級管理員';
+    if (!USERNAME.test(username)) bad('帳號只能用小寫英文、數字、. _ -，2～32 個字');
+    const p = passwordProblem(body.password, username); if (p) bad(p);
+    const id = newId('acc');
+    await store.batch([
+      { path: 'settings/_super', data: { accountId: id }, mustNotExist: true },
+      { path: `logins/|${username}`, data: { accountId: id }, mustNotExist: true },
+      { path: `accounts/${id}`, data: { schoolId: '', role: 'super', username, name, pass: await hashPassword(body.password), sessVer: 0, createdAt: Date.now() } },
+    ]);
+    return { ok: true };
+  }
+  if (M === 'POST setup/reset') {   // 忘記超級管理員密碼：用安裝碼重設
+    checkSetupCode(env, body.code);
+    const s = await store.get('settings/_super'); if (!s) bad('還沒有超級管理員');
+    const acc = await store.get(`accounts/${s.accountId}`); if (!acc) bad('找不到超級管理員帳號');
+    const p = passwordProblem(body.password, acc.username); if (p) bad(p);
+    await store.set(`accounts/${s.accountId}`, { pass: await hashPassword(body.password), sessVer: (acc.sessVer || 0) + 1, failCount: 0, lockUntil: 0 }, { merge: true });
+    forgetSessions();
+    return { ok: true, username: acc.username };
+  }
+  if (M === 'POST auth/login') {
+    const school = str(body.school, 16).toLowerCase(), username = str(body.username, 32).toLowerCase();
+    const password = String(body.password ?? '');
+    const fail = () => deny('學校代碼、帳號或密碼不正確');
+    if (!username || !password || password.length > 64) fail();
+    const map = await store.get(`logins/${school}|${username}`);
+    if (!map) fail();
+    const acc = await store.get(`accounts/${map.accountId}`);
+    if (!acc) fail();
+    if (acc.lockUntil > Date.now()) deny(`密碼錯太多次，請 ${Math.ceil((acc.lockUntil - Date.now()) / 60000)} 分鐘後再試`);
+    let ok = false;
+    if (acc.pass) ok = await checkPassword(password, acc.pass);
+    else if (env.SETUP_CODE) ok = safeEqual(password.trim().toLowerCase(), await (await codeMaker(env))(map.accountId, acc.resetN));
+    if (!ok) {
+      const n = (acc.failCount || 0) + 1;
+      await store.set(`accounts/${map.accountId}`, n >= LOCK_AFTER ? { failCount: 0, lockUntil: Date.now() + LOCK_MS } : { failCount: n }, { merge: true });
+      fail();
     }
-    case 'POST login': {   // 按下登入時呼叫一次：記錄登入
-      const ts = Date.now();
-      const ops = [{ path: `logs/${newId('log')}`, data: { type: 'login', ts, uid: me.uid, role: me.role, name: me.name, studentNo: me.studentNo || '', className: me.className || '' } }];
+    return finishLogin(store, { id: map.accountId, ...acc }, !!body.remember, 'password');
+  }
+  if (M === 'POST auth/google') {
+    let g;
+    try { g = await verifyGoogleToken(str(body.idToken, 4000), env); } catch (e) { throw new HttpError(401, e.message); }
+    if (!g.email || !g.emailVerified) deny('這個 Google 帳號沒有已驗證的信箱');
+    const map = await store.get(`emails/${g.email}`);
+    if (!map) deny(`${g.email} 還沒有綁定帳號。請先用帳號密碼登入，到「個人設定」綁定 Gmail；或請學校註冊組登記你的信箱。`);
+    const acc = await store.get(`accounts/${map.accountId}`);
+    if (!acc) deny('找不到這個信箱綁定的帳號');
+    if (g.picture && g.picture !== acc.photo) { acc.photo = g.picture; await store.set(`accounts/${map.accountId}`, { photo: g.picture }, { merge: true }); }
+    return finishLogin(store, { id: map.accountId, ...acc }, !!body.remember, 'google');
+  }
+  return null;
+}
+
+async function finishLogin(store, acc, remember, via) {
+  if (acc.disabled) deny('這個帳號已停用，請洽學校註冊組');
+  let school = null;
+  if (acc.schoolId) {
+    school = await store.get(`schools/${acc.schoolId}`);
+    if (!school || school.disabled) deny('這間學校的帳號目前停用中');
+  }
+  const token = await createSession(store, acc, remember, via);
+  const ts = Date.now();
+  const ops = [{ path: `accounts/${acc.id}`, data: { lastLoginAt: ts, failCount: 0, lockUntil: 0 }, merge: true }];
+  if (acc.role === 'student') {
+    ops.push({ path: `logs/${newId('log')}`, data: { schoolId: acc.schoolId, sk: skOf(acc.schoolId, acc.studentNo), type: 'login', ts, via, studentNo: acc.studentNo, name: acc.name, className: acc.className || '' } });
+  }
+  await store.batch(ops);
+  if (acc.role === 'student') await store.increment(`studentStats/${skOf(acc.schoolId, acc.studentNo)}`, { loginCount: 1 }, { schoolId: acc.schoolId, studentNo: acc.studentNo, name: acc.name, className: acc.className || '', classKey: classKey(acc.schoolId, acc.className), lastLoginAt: ts });
+  return { token, me: meOf(acc, school, via) };
+}
+
+// ── 權限 ────────────────────────────────────────────────────
+const staffOnly = me => { if (me.role !== 'teacher' && me.role !== 'admin') deny('只有老師或註冊組可以使用'); };
+const adminOnly = me => { if (me.role !== 'admin') deny('只有註冊組可以使用'); };
+const superOnly = me => { if (me.role !== 'super') deny('只有超級管理員可以使用'); };
+const studentOnly = me => { if (me.role !== 'student') deny('只有學生可以使用'); };
+const canEdit = (me, doc) => me.role === 'admin' || doc.ownerId === me.uid;
+/** 誰可以管理哪個帳號：超級管理員管各校註冊組；註冊組管自己學校的老師與學生 */
+function canManage(me, acc) {
+  if (me.role === 'super') return acc.role === 'admin';
+  if (me.role === 'admin') return acc.schoolId === me.schoolId && (acc.role === 'teacher' || acc.role === 'student');
+  return false;
+}
+const sameSchool = (me, doc) => !!doc && doc.schoolId === me.schoolId;
+const skOf = (school, no) => `${school}|${no}`;
+const classKey = (school, cls) => `${school}|${cls || ''}`;
+
+async function settingsOf(store, schoolId) {
+  const s = await store.get(`settings/${schoolId}`) || {};
+  return { ...DEFAULT_SETTINGS, ...s, classes: s.classes || [] };
+}
+/** 學生只拿得到和規則有關的設定，看不到數值公式 */
+const publicSettings = s => ({ turnSeconds: s.turnSeconds, revealSeconds: s.revealSeconds, handSize: s.handSize, classes: [] });
+
+function cleanNickname(v) {
+  const s = str(v, 40).replace(/[<>"'`\\\u0000-\u001f\u200b-\u200f\u202a-\u202e]/g, '').replace(/\s+/g, ' ').trim();
+  if ([...s].length > 12) bad('暱稱最多 12 個字');
+  if (/幹|靠北|靠杯|白癡|白痴|智障|腦殘|垃圾|fuck|shit|bitch|操你|去死/i.test(s)) bad('暱稱有不適當的字，請換一個');
+  return s;
+}
+
+const accountOut = a => ({
+  id: a.id, role: a.role, schoolId: a.schoolId || '', username: a.username, name: a.name || '', nickname: a.nickname || '',
+  studentNo: a.studentNo || '', className: a.className || '', email: a.email || '', photo: a.photo || '',
+  disabled: !!a.disabled, hasPassword: !!a.pass, lastLoginAt: a.lastLoginAt || 0, createdAt: a.createdAt || 0,
+});
+
+async function createStaffAccount(store, env, { schoolId, role, username, name, email }) {
+  username = str(username, 32).toLowerCase(); name = str(name, 30); email = str(email, 100).toLowerCase();
+  if (!USERNAME.test(username)) bad('帳號只能用小寫英文、數字、. _ -，2～32 個字');
+  if (!name) bad('請輸入姓名');
+  if (email && !EMAIL.test(email)) bad('信箱格式不正確');
+  const code = await codeMaker(env);   // 沒設定 SETUP_CODE 時先擋下來，不建立帳號
+  const id = newId('acc');
+  const ops = [
+    { path: `logins/${schoolId}|${username}`, data: { accountId: id }, mustNotExist: true },
+    { path: `accounts/${id}`, data: { schoolId, role, username, name, email, resetN: 0, sessVer: 0, createdAt: Date.now() } },
+  ];
+  if (email) ops.push({ path: `emails/${email}`, data: { accountId: id }, mustNotExist: true });
+  try { await store.batch(ops); }
+  catch (e) { if (e instanceof ConflictError) bad(`帳號「${username}」${email ? '或信箱' : ''}已經有人使用`); throw e; }
+  return { id, username, name, role, schoolId, code: await code(id, 0) };
+}
+
+// ── 需要登入的功能 ─────────────────────────────────────────────
+async function route(method, [a, b, c, d], q, body, me, env, store, token) {
+  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults']);
+  const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
+  const sid = me.schoolId;
+  switch (M) {
+    // ── 自己 ──
+    case 'GET me': {
+      if (me.role === 'super') return { me };
+      const settings = await settingsOf(store, sid);
+      if (me.role !== 'student') return { me, settings, formulas: formulaText(settings) };
+      const [grade, stats] = await Promise.all([store.get(`grades/${skOf(sid, me.studentNo)}`), store.get(`studentStats/${skOf(sid, me.studentNo)}`)]);
+      // 學生只看得到等級，看不到原始分數和內部數值
+      return { me, settings: publicSettings(settings), levels: grade ? { ...levelsOf(grade, settings), exam: grade.exam || '' } : null, stats: statsForStudent(stats) };
+    }
+    case 'POST auth/logout': { await dropSession(store, token); return { ok: true }; }
+    case 'POST me/password': {
+      const acc = await store.get(`accounts/${me.uid}`);
+      if (acc.pass && !(await checkPassword(String(body.current ?? ''), acc.pass))) bad('目前的密碼不正確');
+      const p = passwordProblem(body.password, acc.username); if (p) bad(p);
+      const ver = (acc.sessVer || 0) + 1;
+      await store.set(`accounts/${me.uid}`, { pass: await hashPassword(body.password), sessVer: ver }, { merge: true });
+      forgetSessions();
+      // 其他裝置的登入全部登出，這台換一組新的憑證
+      const newToken = await createSession(store, { ...acc, id: me.uid, sessVer: ver }, true, 'password');
+      return { ok: true, token: newToken };
+    }
+    case 'PUT me/nickname': {
+      studentOnly(me);
+      const nickname = cleanNickname(body.nickname);
+      await store.set(`accounts/${me.uid}`, { nickname }, { merge: true });
+      forgetSessions();
+      return { ok: true, display: nickname || maskName(me.name) };
+    }
+    case 'POST me/google': {   // 綁定 Gmail（之後可以用 Gmail 登入，頭像用 Gmail 的照片）
+      let g;
+      try { g = await verifyGoogleToken(str(body.idToken, 4000), env); } catch (e) { bad(e.message); }
+      if (!g.email || !g.emailVerified) bad('這個 Google 帳號沒有已驗證的信箱');
+      const acc = await store.get(`accounts/${me.uid}`);
+      const cur = await store.get(`emails/${g.email}`);
+      if (cur && cur.accountId !== me.uid) bad(`${g.email} 已經綁定在別的帳號`);
+      const ops = [{ path: `emails/${g.email}`, data: { accountId: me.uid } }, { path: `accounts/${me.uid}`, data: { email: g.email, photo: g.picture || '' }, merge: true }];
+      if (acc.email && acc.email !== g.email) ops.push({ path: `emails/${acc.email}`, delete: true });
       await store.batch(ops);
-      if (me.role === 'student') await store.increment(`studentStats/${me.studentNo}`, { loginCount: 1 }, { studentNo: me.studentNo, name: me.name, className: me.className, lastLoginAt: ts });
+      forgetSessions();
+      return { ok: true, email: g.email, photo: g.picture || '' };
+    }
+    case 'DELETE me/google': {
+      const acc = await store.get(`accounts/${me.uid}`);
+      if (!acc.pass) bad('請先設定密碼，再解除 Gmail 綁定（不然會無法登入）');
+      const ops = [{ path: `accounts/${me.uid}`, data: { email: '', photo: '' }, merge: true }];
+      if (acc.email) ops.push({ path: `emails/${acc.email}`, delete: true });
+      await store.batch(ops);
+      forgetSessions();
+      return { ok: true };
+    }
+
+    // ── 超級管理員：學校 ──
+    case 'GET schools': {
+      superOnly(me);
+      const [schools, admins] = await Promise.all([store.query('schools', [], 2000), store.query('accounts', [['role', '==', 'admin']], 5000)]);
+      return {
+        schools: schools.map(s => ({ code: s.id, name: s.name, disabled: !!s.disabled, createdAt: s.createdAt || 0, registrars: admins.filter(x => x.schoolId === s.id).map(accountOut) }))
+          .sort((x, y) => x.code.localeCompare(y.code)),
+      };
+    }
+    case 'POST schools': {
+      superOnly(me);
+      const code = str(body.code, 16).toLowerCase(), name = str(body.name, 40);
+      if (!SCHOOL.test(code)) bad('學校代碼只能用小寫英文和數字，2～16 個字');
+      if (!name) bad('請輸入學校名稱');
+      if (str(body.regUsername)) await codeMaker(env);   // 沒設定 SETUP_CODE 時先擋下來
+      try { await store.set(`schools/${code}`, { name, createdAt: Date.now() }, { mustNotExist: true }); }
+      catch (e) { if (e instanceof ConflictError) bad(`學校代碼「${code}」已經有人使用`); throw e; }
+      let registrar = null;
+      if (str(body.regUsername)) {
+        try { registrar = await createStaffAccount(store, env, { schoolId: code, role: 'admin', username: body.regUsername, name: body.regName, email: body.regEmail }); }
+        catch (e) { await store.del(`schools/${code}`); throw e; }
+      }
+      return { ok: true, registrar };
+    }
+    case 'PUT schools/:': {
+      superOnly(me);
+      const code = str(b, 16);
+      const s = await store.get(`schools/${code}`); if (!s) notFound('找不到這間學校');
+      const patch = {};
+      if (body.name !== undefined) { patch.name = str(body.name, 40); if (!patch.name) bad('請輸入學校名稱'); }
+      if (body.disabled !== undefined) patch.disabled = !!body.disabled;
+      await store.set(`schools/${code}`, patch, { merge: true });
+      forgetSessions();
+      return { ok: true };
+    }
+    case 'POST schools/:/registrars': {
+      superOnly(me);
+      const code = str(b, 16);
+      if (!(await store.get(`schools/${code}`))) notFound('找不到這間學校');
+      return { account: await createStaffAccount(store, env, { schoolId: code, role: 'admin', username: body.username, name: body.name, email: body.email }) };
+    }
+
+    // ── 帳號管理（超級管理員管註冊組；註冊組管老師、學生）──
+    case 'GET accounts': {
+      if (me.role !== 'super' && me.role !== 'admin') deny('沒有權限');
+      const role = str(q.get('role'), 10);
+      let rows;
+      if (me.role === 'super') {
+        rows = await store.query('accounts', [['role', '==', 'admin'], ...(q.get('school') ? [['schoolId', '==', str(q.get('school'), 16)]] : [])], 2000);
+      } else if (role === 'student') {
+        const cls = str(q.get('className'), 30), no = str(q.get('no'), 20).toLowerCase();
+        if (no) { const m = await store.get(`logins/${sid}|${no}`); const acc = m && await store.get(`accounts/${m.accountId}`); rows = acc && acc.role === 'student' ? [{ id: m.accountId, ...acc }] : []; }
+        else if (cls) rows = await store.query('accounts', [['classKey', '==', classKey(sid, cls)]], 300);
+        else bad('請選擇班級或輸入學號');
+      } else {
+        rows = await store.query('accounts', [['schoolId', '==', sid], ['role', '==', 'teacher']], 1000);
+      }
+      return { accounts: rows.map(accountOut).sort((x, y) => (x.studentNo || x.username).localeCompare(y.studentNo || y.username)) };
+    }
+    case 'POST accounts': {   // 註冊組新增老師帳號
+      adminOnly(me);
+      return { account: await createStaffAccount(store, env, { schoolId: sid, role: 'teacher', username: body.username, name: body.name, email: body.email }) };
+    }
+    case 'GET accounts/codes': {   // 還沒改密碼的帳號的初始密碼（給註冊組列印、發給學生）
+      if (me.role !== 'super' && me.role !== 'admin') deny('沒有權限');
+      let rows;
+      if (me.role === 'super') rows = await store.query('accounts', [['role', '==', 'admin'], ['schoolId', '==', str(q.get('school'), 16)]], 500);
+      else if (q.get('className')) rows = await store.query('accounts', [['classKey', '==', classKey(sid, str(q.get('className'), 30))]], 300);
+      else rows = await store.query('accounts', [['schoolId', '==', sid], ['role', '==', 'teacher']], 1000);
+      const code = await codeMaker(env);
+      const list = [];
+      for (const r of rows.filter(x => !x.pass && canManage(me, x))) list.push({ username: r.username, name: r.name, studentNo: r.studentNo || '', className: r.className || '', role: r.role, schoolId: r.schoolId, code: await code(r.id, r.resetN) });
+      return { list: list.sort((x, y) => (x.studentNo || x.username).localeCompare(y.studentNo || y.username)) };
+    }
+    case 'PUT accounts/:': {
+      const acc = await store.get(`accounts/${b}`);
+      if (!acc || !canManage(me, acc)) notFound('找不到這個帳號');
+      const patch = {}, ops = [];
+      if (body.name !== undefined) { patch.name = str(body.name, 30); if (!patch.name) bad('請輸入姓名'); }
+      if (body.disabled !== undefined) { patch.disabled = !!body.disabled; patch.sessVer = (acc.sessVer || 0) + 1; }
+      if (body.clearNickname) patch.nickname = '';
+      if (body.email !== undefined) {
+        const email = str(body.email, 100).toLowerCase();
+        if (email && !EMAIL.test(email)) bad('信箱格式不正確');
+        if (email !== (acc.email || '')) {
+          if (acc.email) ops.push({ path: `emails/${acc.email}`, delete: true });
+          if (email) ops.push({ path: `emails/${email}`, data: { accountId: b }, mustNotExist: true });
+          patch.email = email; if (!email) patch.photo = '';
+        }
+      }
+      ops.push({ path: `accounts/${b}`, data: patch, merge: true });
+      if (patch.name && acc.role === 'student') ops.push({ path: `grades/${skOf(acc.schoolId, acc.studentNo)}`, data: { name: patch.name }, merge: true });
+      try { await store.batch(ops); }
+      catch (e) { if (e instanceof ConflictError) bad('這個信箱已經綁定在別的帳號'); throw e; }
+      forgetSessions();
+      return { ok: true };
+    }
+    case 'POST accounts/:/reset': {   // 重設成新的初始密碼，舊密碼與所有登入失效
+      const acc = await store.get(`accounts/${b}`);
+      if (!acc || !canManage(me, acc)) notFound('找不到這個帳號');
+      const code = await codeMaker(env);
+      const n = (acc.resetN || 0) + 1;
+      const next = { ...acc, resetN: n, sessVer: (acc.sessVer || 0) + 1, failCount: 0, lockUntil: 0 };
+      delete next.pass;
+      await store.set(`accounts/${b}`, next);
+      forgetSessions();
+      return { ok: true, username: acc.username, code: await code(b, n) };
+    }
+    case 'DELETE accounts/:': {
+      const acc = await store.get(`accounts/${b}`);
+      if (!acc || !canManage(me, acc)) notFound('找不到這個帳號');
+      const ops = [{ path: `accounts/${b}`, delete: true }, { path: `logins/${acc.schoolId}|${acc.username}`, delete: true }];
+      if (acc.email) ops.push({ path: `emails/${acc.email}`, delete: true });
+      if (acc.role === 'student') ops.push({ path: `grades/${skOf(acc.schoolId, acc.studentNo)}`, delete: true });
+      await store.batch(ops);
+      forgetSessions();
       return { ok: true };
     }
 
     // ── 教室 ──
     case 'GET rooms': {
-      if (q.get('q')) {   // 用名稱開頭搜尋（學生、老師都可以）
+      if (me.role === 'super') deny('超級管理員沒有教室');
+      if (q.get('q')) {   // 用名稱開頭搜尋（同一間學校）
         const s = str(q.get('q'), 30);
-        const rows = await store.query('rooms', [['name', '>=', s], ['name', '<=', s + '\uf8ff']], 20);
+        const rows = await store.query('rooms', [['name', '>=', s], ['name', '<=', s + HIGH], ['schoolId', '==', sid]], 20);
         return { rooms: rows.map(roomOut) };
       }
       staffOnly(me);
-      const rows = me.role === 'admin' && q.get('all') ? await store.query('rooms', [], 500) : await store.query('rooms', [['ownerId', '==', me.uid]], 300);
+      const rows = me.role === 'admin' && q.get('all') ? await store.query('rooms', [['schoolId', '==', sid]], 1000) : await store.query('rooms', [['ownerId', '==', me.uid]], 300);
       return { rooms: rows.map(roomOut).sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0)) };
     }
     case 'GET rooms/:': {
       const code = str(b, 6);
       if (!/^\d{6}$/.test(code)) bad('教室編號是 6 位數字');
       const room = await store.get(`rooms/${code}`);
-      if (!room) throw new HttpError(404, '找不到這個教室編號');
-      const bank = await store.get(`banks/${room.bankId}`);
-      return { room: { ...roomOut({ id: code, ...room }), bank: bank ? bankOut({ id: room.bankId, ...bank }) : null } };
+      if (!sameSchool(me, room)) notFound('找不到這個教室編號');
+      const ids = bankIdsOf(room);
+      const banks = await store.getMany('banks', ids);
+      const list = ids.map(id => sameSchool(me, banks.get(id)) ? bankOut({ id, ...banks.get(id) }) : null).filter(Boolean);
+      const stars = [0, 0, 0, 0, 0]; list.forEach(x => x.stars.forEach((n, i) => { stars[i] += n; }));
+      return { room: { ...roomOut({ id: code, ...room }), banks: list, bank: { name: list.map(x => x.name).join('、'), count: list.reduce((s, x) => s + x.count, 0), stars } } };
     }
     case 'POST rooms/:/enter': {
       const code = str(b, 6);
-      await store.set(`logs/${newId('log')}`, { type: 'enter_room', ts: Date.now(), uid: me.uid, role: me.role, name: me.name, studentNo: me.studentNo || '', className: me.className || '', roomCode: code, roomName: str(body.roomName, 60) });
+      if (me.role !== 'student') return { ok: true };
+      await store.set(`logs/${newId('log')}`, { schoolId: sid, sk: skOf(sid, me.studentNo), type: 'enter_room', ts: Date.now(), studentNo: me.studentNo, name: me.name, className: me.className, roomCode: code, roomName: str(body.roomName, 60) });
       return { ok: true };
     }
     case 'POST rooms': {
       staffOnly(me);
-      const name = str(body.name, 30), bankId = str(body.bankId, 60);
+      const name = str(body.name, 30);
       if (!name) bad('請輸入教室名稱');
-      const bank = await store.get(`banks/${bankId}`);
-      if (!bank) bad('找不到這個題庫');
+      const ids = [...new Set((Array.isArray(body.bankIds) ? body.bankIds : [body.bankId]).map(x => str(x, 60)).filter(Boolean))].slice(0, 20);
+      if (!ids.length) bad('請至少選一個題庫');
+      const banks = await store.getMany('banks', ids);
+      const list = ids.map(id => sameSchool(me, banks.get(id)) ? { id, ...banks.get(id) } : null);
+      if (list.some(x => !x)) bad('找不到選擇的題庫');
       for (let i = 0; i < 8; i++) {
         const code = String(100000 + Math.floor(Math.random() * 900000));
-        const room = { code, name, bankId, bankName: bank.name, ownerId: me.uid, ownerName: me.name, createdAt: Date.now() };
+        const room = { schoolId: sid, code, name, bankIds: ids, bankNames: list.map(x => x.name), ownerId: me.uid, ownerName: me.name, createdAt: Date.now() };
         try { await store.set(`rooms/${code}`, room, { mustNotExist: true }); return { room: roomOut({ id: code, ...room }) }; }
         catch (e) { if (!(e instanceof ConflictError)) throw e; }
       }
@@ -113,8 +430,8 @@ async function route(method, [a, b, c, d], q, body, me, env, store) {
     case 'DELETE rooms/:': {
       staffOnly(me);
       const room = await store.get(`rooms/${str(b, 6)}`);
-      if (!room) throw new HttpError(404, '找不到這個教室');
-      if (!canEdit(me, room)) throw new HttpError(403, '只能刪除自己建立的教室');
+      if (!sameSchool(me, room)) notFound('找不到這個教室');
+      if (!canEdit(me, room)) deny('只能刪除自己建立的教室');
       await store.del(`rooms/${str(b, 6)}`);
       return { ok: true };
     }
@@ -122,13 +439,13 @@ async function route(method, [a, b, c, d], q, body, me, env, store) {
     // ── 題庫（答案只有老師、註冊組看得到）──
     case 'GET banks': {
       staffOnly(me);
-      const rows = await store.query('banks', [], 500);
+      const rows = await store.query('banks', [['schoolId', '==', sid]], 1000);
       return { banks: rows.map(bankOut).sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0)) };
     }
     case 'GET banks/:': {
       staffOnly(me);
       const [meta, sec] = await Promise.all([store.get(`banks/${b}`), store.get(`bankSecrets/${b}`)]);
-      if (!meta) throw new HttpError(404, '找不到這個題庫');
+      if (!sameSchool(me, meta)) notFound('找不到這個題庫');
       return { bank: { ...bankOut({ id: b, ...meta }), questions: sec?.questions || [] } };
     }
     case 'POST banks': {
@@ -137,72 +454,41 @@ async function route(method, [a, b, c, d], q, body, me, env, store) {
       const questions = cleanQuestions(body.questions);
       if (!questions.length) bad('沒有可匯入的題目');
       const id = newId('bank');
-      const meta = { name, subject: str(body.subject, 20), ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), ...countOf(questions) };
-      await store.batch([{ path: `bankSecrets/${id}`, data: { ownerId: me.uid, questions } }, { path: `banks/${id}`, data: meta }]);
+      const meta = { schoolId: sid, name, subject: str(body.subject, 20), ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), ...countOf(questions) };
+      await store.batch([{ path: `bankSecrets/${id}`, data: { schoolId: sid, ownerId: me.uid, questions } }, { path: `banks/${id}`, data: meta }]);
       return { bank: bankOut({ id, ...meta }) };
     }
     case 'DELETE banks/:': {
       staffOnly(me);
       const meta = await store.get(`banks/${b}`);
-      if (!meta) throw new HttpError(404, '找不到這個題庫');
-      if (!canEdit(me, meta)) throw new HttpError(403, '只能刪除自己建立的題庫');
+      if (!sameSchool(me, meta)) notFound('找不到這個題庫');
+      if (!canEdit(me, meta)) deny('只能刪除自己建立的題庫');
       await store.batch([{ path: `banks/${b}`, delete: true }, { path: `bankSecrets/${b}`, delete: true }]);
       return { ok: true };
     }
     case 'DELETE banks/:/questions/:': {
       staffOnly(me);
       const [meta, sec] = await Promise.all([store.get(`banks/${b}`), store.get(`bankSecrets/${b}`)]);
-      if (!meta || !sec) throw new HttpError(404, '找不到這個題庫');
-      if (!canEdit(me, meta)) throw new HttpError(403, '只能修改自己建立的題庫');
+      if (!sameSchool(me, meta) || !sec) notFound('找不到這個題庫');
+      if (!canEdit(me, meta)) deny('只能修改自己建立的題庫');
       const questions = sec.questions.filter(x => x.id !== d);
       await store.batch([{ path: `bankSecrets/${b}`, data: { questions }, merge: true }, { path: `banks/${b}`, data: countOf(questions), merge: true }]);
       return { ok: true, count: questions.length };
     }
 
-    // ── 成績（註冊組）──
+    // ── 成績（註冊組匯入；老師可查）──
     case 'GET grades': {
       staffOnly(me);
       let rows;
-      if (q.get('no')) { const g = await store.get(`grades/${str(q.get('no'), 20)}`); rows = g ? [{ id: str(q.get('no'), 20), ...g }] : []; }
-      else if (q.get('className')) rows = await store.query('grades', [['className', '==', str(q.get('className'), 30)]], 200);
+      if (q.get('no')) { const g = await store.get(`grades/${skOf(sid, str(q.get('no'), 20))}`); rows = g ? [g] : []; }
+      else if (q.get('className')) rows = await store.query('grades', [['classKey', '==', classKey(sid, str(q.get('className'), 30))]], 300);
       else bad('請選擇班級或輸入學號');
-      return { students: rows.map(gradeOut).sort((x, y) => x.studentNo.localeCompare(y.studentNo)) };
+      const s = await settingsOf(store, sid);
+      return { students: rows.map(g => gradeOut(g, s)).sort((x, y) => x.studentNo.localeCompare(y.studentNo)) };
     }
-    case 'POST grades': {
-      adminOnly(me);
-      const list = Array.isArray(body.records) ? body.records.slice(0, 600) : bad('沒有資料');
-      const ops = [], errors = [], classes = new Set();
-      const ts = Date.now();
-      for (const r of list) {
-        const rec = {
-          studentNo: str(r.studentNo, 20), name: str(r.name, 30), className: str(r.className, 30),
-          chinese: Number(r.chinese), english: Number(r.english), math: Number(r.math),
-          total: isNum(r.total) ? Number(r.total) : null, avg: isNum(r.avg) ? Number(r.avg) : null,
-          exam: str(r.exam, 30), email: str(r.email, 100).toLowerCase(), updatedAt: ts,
-        };
-        if (!/^[A-Za-z0-9_-]{1,20}$/.test(rec.studentNo) || !rec.name) { errors.push(`學號「${rec.studentNo}」：學號或姓名不正確`); continue; }
-        if ([rec.chinese, rec.english, rec.math].some(x => !Number.isFinite(x))) { errors.push(`學號 ${rec.studentNo}：成績不是數字`); continue; }
-        ops.push({ path: `grades/${rec.studentNo}`, data: rec });
-        if (rec.email && /^[^@\s/]+@[^@\s/]+$/.test(rec.email)) ops.push({ path: `studentEmails/${rec.email}`, data: { studentNo: rec.studentNo } });
-        if (rec.className) classes.add(rec.className);
-      }
-      if (ops.length) {
-        const s = await store.get('settings/game') || {};
-        const all = [...new Set([...(s.classes || []), ...classes])].sort((x, y) => x.localeCompare(y, 'zh-Hant'));
-        ops.push({ path: 'settings/game', data: { classes: all }, merge: true });
-        await store.batch(ops);
-        forgetIdentities();
-      }
-      return { saved: ops.filter(o => o.path.startsWith('grades/')).length, errors };
-    }
-    case 'DELETE grades/:': {
-      adminOnly(me);
-      await store.del(`grades/${str(b, 20)}`);
-      forgetIdentities();
-      return { ok: true };
-    }
+    case 'POST grades': return importGrades(body, me, env, store);
 
-    // ── 設定（註冊組）──
+    // ── 數值設定（註冊組）──
     case 'PUT settings': {
       adminOnly(me);
       const s = {};
@@ -212,47 +498,23 @@ async function route(method, [a, b, c, d], q, body, me, env, store) {
       }
       if (!(s.handMin <= s.handSize && s.handSize <= s.handMax)) bad('需符合：最少 ≤ 預設 ≤ 最多');
       if (s.subjectCount < 1) bad('科目數至少 1');
-      const pat = str(body.studentEmailPattern, 200);
-      if (pat) { try { new RegExp(pat); } catch { bad('學生信箱格式不是正確的規則運算式'); } }
-      s.studentEmailPattern = pat;
-      await store.set('settings/game', s, { merge: true });
-      forgetIdentities();
-      return { settings: await settingsOf(store) };
+      if (s.turnSeconds < 10 || s.turnSeconds > 300) bad('每回合時間需在 10～300 秒');
+      await store.set(`settings/${sid}`, s, { merge: true });
+      const ns = await settingsOf(store, sid);
+      return { settings: ns, formulas: formulaText(ns) };
     }
-
-    // ── 老師帳號（註冊組）──
-    case 'GET staff': {
-      adminOnly(me);
-      return { staff: (await store.query('staff', [], 500)).map(x => ({ email: x.id, role: x.role, name: x.name || '' })) };
-    }
-    case 'POST staff': {
-      adminOnly(me);
-      const email = str(body.email, 100).toLowerCase(), name = str(body.name, 30), role = body.role === 'admin' ? 'admin' : 'teacher';
-      if (!/^[^@\s/]+@[^@\s/]+\.[^@\s/]+$/.test(email)) bad('請輸入正確的信箱');
-      if (!name) bad('請輸入姓名');
-      await store.set(`staff/${email}`, { email, name, role, createdAt: Date.now() });
-      forgetIdentities();
-      return { ok: true };
-    }
-    case 'DELETE staff/:': {
-      adminOnly(me);
-      const email = str(b, 100).toLowerCase();
-      if (email === me.email) bad('不能移除自己');
-      await store.del(`staff/${email}`);
-      forgetIdentities();
-      return { ok: true };
-    }
+    case 'GET settings/defaults': { staffOnly(me); return { settings: DEFAULT_SETTINGS }; }
 
     // ── 對戰電腦（學生）：在伺服器開一個有電腦對手的對戰房間 ──
     case 'POST battle/ai': {
       studentOnly(me);
       const code = str(body.roomCode, 6);
       const room = await store.get(`rooms/${code}`);
-      if (!room) throw new HttpError(404, '找不到這個教室');
+      if (!sameSchool(me, room)) notFound('找不到這個教室');
       const battleId = crypto.randomUUID();
       const stub = env.BATTLE.get(env.BATTLE.idFromName(battleId));
       try {
-        await stub.init({ battleId, room: { id: code, code, name: room.name, bankId: room.bankId }, players: [{ uid: me.uid, studentNo: me.studentNo, name: me.name, className: me.className }], ai: true });
+        await stub.init({ battleId, room: roomForBattle(code, room), players: [playerOf(me)], ai: true });
       } catch (e) { bad('開房失敗：' + (e.message || e)); }
       return { battleId };
     }
@@ -264,62 +526,116 @@ async function route(method, [a, b, c, d], q, body, me, env, store) {
       const days = Math.min(365, Math.max(1, Number(q.get('days')) || 30));
       if (!cls && !roomCode) bad('請選擇班級或教室');
       const since = Date.now() - days * DAY;
-      const [students, stats, battles] = await Promise.all([
-        cls ? store.query('grades', [['className', '==', cls]], 200) : Promise.resolve([]),
-        cls ? store.query('studentStats', [['className', '==', cls]], 200) : Promise.resolve([]),
-        roomCode ? store.query('battles', [['roomCode', '==', roomCode]], 1000) : store.query('battles', [['endedAt', '>=', since]], 2000),
+      const [students, stats, accts, battles] = await Promise.all([
+        cls ? store.query('grades', [['classKey', '==', classKey(sid, cls)]], 300) : Promise.resolve([]),
+        cls ? store.query('studentStats', [['classKey', '==', classKey(sid, cls)]], 300) : Promise.resolve([]),
+        cls ? store.query('accounts', [['classKey', '==', classKey(sid, cls)]], 300) : Promise.resolve([]),
+        roomCode ? store.query('battles', [['roomCode', '==', roomCode], ['schoolId', '==', sid]], 1000) : store.query('battles', [['endedAt', '>=', since], ['schoolId', '==', sid]], 3000),
       ]);
+      const nick = Object.fromEntries(accts.map(x => [x.studentNo, x.nickname || '']));
       const inClass = bt => !cls || bt.players.some(p => !p.ai && p.className === cls);
       const list = battles.filter(bt => (bt.endedAt || 0) >= since && inClass(bt));
-      return { students: students.map(gradeOut), stats: Object.fromEntries(stats.map(s => [s.id, s])), battles: list, since, days };
+      const s = await settingsOf(store, sid);
+      return { students: students.map(g => ({ ...gradeOut(g, s), nickname: nick[g.studentNo] || '' })), stats: Object.fromEntries(stats.map(x => [x.studentNo, x])), battles: list, since, days };
     }
     case 'GET students/:/logs': {
       staffOnly(me);
-      const no = str(b, 20);
+      const sk = skOf(sid, str(b, 20));
       const [logs, battles] = await Promise.all([
-        store.query('logs', [['studentNo', '==', no]], 300),
-        store.query('battles', [['playerNos', 'array-contains', no]], 200),
+        store.query('logs', [['sk', '==', sk]], 300),
+        store.query('battles', [['playerNos', 'array-contains', sk]], 200),
       ]);
       return { logs, battles };
     }
 
-    // ── 資料備份（註冊組）──
+    // ── 資料備份（註冊組：只含自己學校）──
     case 'GET admin/export': {
       adminOnly(me);
-      const cols = ['settings', 'staff', 'grades', 'studentEmails', 'banks', 'bankSecrets', 'rooms', 'studentStats', 'users'];
-      const out = { format: 'xueba-cloud-backup', version: 1, exportedAt: Date.now() };
-      for (const c of cols) out[c] = Object.fromEntries((await store.query(c, [], 5000)).map(({ id, ...x }) => [id, x]));
-      if (q.get('battles')) out.battles = Object.fromEntries((await store.query('battles', [['endedAt', '>=', Date.now() - 365 * DAY]], 5000)).map(({ id, ...x }) => [id, x]));
+      const out = { format: 'xueba-school-backup', version: 2, schoolId: sid, exportedAt: Date.now() };
+      out.settings = await store.get(`settings/${sid}`) || {};
+      out.accounts = (await store.query('accounts', [['schoolId', '==', sid]], 20000)).map(accountOut);
+      for (const col of ['grades', 'banks', 'bankSecrets', 'rooms', 'studentStats']) {
+        out[col] = Object.fromEntries((await store.query(col, [['schoolId', '==', sid]], 20000)).map(({ id, ...x }) => [id, x]));
+      }
+      if (q.get('battles')) out.battles = Object.fromEntries((await store.query('battles', [['endedAt', '>=', Date.now() - 365 * DAY], ['schoolId', '==', sid]], 20000)).map(({ id, ...x }) => [id, x]));
       return out;
-    }
-    case 'POST admin/import': {   // 把試玩版「資料備份」的題庫、教室、設定搬上雲端（成績請用成績匯入）
-      adminOnly(me);
-      const src = body.backup || {};
-      if (!Array.isArray(src.banks)) bad('備份檔格式不正確');
-      const ops = [], idMap = {}, report = { banks: 0, rooms: 0, settings: false };
-      for (const bk of src.banks.slice(0, 200)) {
-        const questions = cleanQuestions(bk.questions);
-        if (!questions.length) continue;
-        const id = newId('bank'); idMap[bk.id] = id;
-        ops.push({ path: `bankSecrets/${id}`, data: { ownerId: me.uid, questions } });
-        ops.push({ path: `banks/${id}`, data: { name: str(bk.name, 60), subject: str(bk.subject, 20), ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), ...countOf(questions) } });
-        report.banks++;
-      }
-      for (const r of (src.rooms || []).slice(0, 300)) {
-        if (!/^\d{6}$/.test(r.code) || !idMap[r.bankId]) continue;
-        const bk = src.banks.find(x => x.id === r.bankId);
-        ops.push({ path: `rooms/${r.code}`, data: { code: r.code, name: str(r.name, 30), bankId: idMap[r.bankId], bankName: str(bk?.name, 60), ownerId: me.uid, ownerName: me.name, createdAt: Date.now() } });
-        report.rooms++;
-      }
-      if (src.settings) {
-        const s = {}; for (const k of Object.keys(DEFAULT_SETTINGS)) if (isNum(src.settings[k])) s[k] = Number(src.settings[k]);
-        ops.push({ path: 'settings/game', data: s, merge: true }); report.settings = true;
-      }
-      await store.batch(ops);
-      return { report };
     }
   }
   throw new HttpError(404, '找不到這個功能');
+}
+
+/** 學生自己的戰績（只有次數與正確率，沒有內部數值） */
+function statsForStudent(s) {
+  s = s || {};
+  return { answered: s.answered || 0, correct: s.correct || 0, battles: s.battles || 0, wins: s.wins || 0 };
+}
+
+/** 匯入成績：同時建立或更新學生帳號（帳號＝學號，初始密碼由系統產生） */
+async function importGrades(body, me, env, store) {
+  adminOnly(me);
+  const sid = me.schoolId;
+  const list = Array.isArray(body.records) ? body.records.slice(0, 400) : bad('沒有資料');
+  const code = await codeMaker(env);
+  const errors = [], recs = [], seen = new Set();
+  const ts = Date.now();
+  for (const r of list) {
+    const rec = {
+      schoolId: sid, studentNo: str(r.studentNo, 20), name: str(r.name, 30), className: str(r.className, 30),
+      chinese: Number(r.chinese), english: Number(r.english), math: Number(r.math),
+      total: isNum(r.total) ? Number(r.total) : null, avg: isNum(r.avg) ? Number(r.avg) : null,
+      exam: str(r.exam, 30), updatedAt: ts,
+    };
+    const email = str(r.email, 100).toLowerCase();
+    if (!/^[A-Za-z0-9_-]{1,20}$/.test(rec.studentNo) || !rec.name) { errors.push(`學號「${rec.studentNo}」：學號或姓名不正確`); continue; }
+    if ([rec.chinese, rec.english, rec.math].some(x => !Number.isFinite(x))) { errors.push(`學號 ${rec.studentNo}：成績不是數字`); continue; }
+    if (email && !EMAIL.test(email)) { errors.push(`學號 ${rec.studentNo}：信箱格式不正確`); continue; }
+    const username = rec.studentNo.toLowerCase();
+    if (seen.has(username)) { errors.push(`學號 ${rec.studentNo}：檔案裡重複出現`); continue; }
+    seen.add(username);
+    rec.classKey = classKey(sid, rec.className);
+    recs.push({ rec, email, username });
+  }
+  const [logins, emails] = await Promise.all([
+    store.getMany('logins', recs.map(x => `${sid}|${x.username}`)),
+    store.getMany('emails', recs.filter(x => x.email).map(x => x.email)),
+  ]);
+  const existing = await store.getMany('accounts', [...logins.values()].map(x => x.accountId));
+  const ops = [], created = [], classes = new Set(), usedEmails = new Set();
+  let saved = 0;
+  for (const { rec, email, username } of recs) {
+    const login = logins.get(`${sid}|${username}`);
+    const acc = login && existing.get(login.accountId);
+    if (login && (!acc || acc.role !== 'student')) { errors.push(`學號 ${rec.studentNo}：帳號「${username}」已經被老師或其他人使用`); continue; }
+    const accountId = login ? login.accountId : 'acc_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    const emailOwner = email && emails.get(email);
+    if (email && ((emailOwner && emailOwner.accountId !== accountId) || usedEmails.has(email))) { errors.push(`學號 ${rec.studentNo}：信箱 ${email} 已經綁定在別的帳號`); continue; }
+    if (email) usedEmails.add(email);
+    ops.push({ path: `grades/${skOf(sid, rec.studentNo)}`, data: { ...rec, accountId } });
+    const info = { name: rec.name, className: rec.className, classKey: rec.classKey };
+    if (acc) {
+      if (email && email !== acc.email) {
+        if (acc.email) ops.push({ path: `emails/${acc.email}`, delete: true });
+        ops.push({ path: `emails/${email}`, data: { accountId } });
+        info.email = email;
+      }
+      ops.push({ path: `accounts/${accountId}`, data: info, merge: true });
+    } else {
+      ops.push({ path: `logins/${sid}|${username}`, data: { accountId } });
+      ops.push({ path: `accounts/${accountId}`, data: { schoolId: sid, role: 'student', username, studentNo: rec.studentNo, ...info, email: email || '', resetN: 0, sessVer: 0, createdAt: ts } });
+      if (email) ops.push({ path: `emails/${email}`, data: { accountId } });
+      created.push({ username, name: rec.name, studentNo: rec.studentNo, className: rec.className, code: await code(accountId, 0) });
+    }
+    if (rec.className) classes.add(rec.className);
+    saved++;
+  }
+  if (ops.length) {
+    const s = await store.get(`settings/${sid}`) || {};
+    const all = [...new Set([...(s.classes || []), ...classes])].sort((x, y) => x.localeCompare(y, 'zh-Hant'));
+    ops.push({ path: `settings/${sid}`, data: { classes: all }, merge: true });
+    await store.batch(ops);
+    forgetSessions();
+  }
+  return { saved, created, errors };
 }
 
 function cleanQuestions(arr) {
@@ -334,7 +650,16 @@ function countOf(questions) {
   const stars = [0, 0, 0, 0, 0]; questions.forEach(x => stars[x.star - 1]++);
   return { count: questions.length, stars };
 }
-const roomOut = r => ({ id: r.id, code: r.code || r.id, name: r.name, bankId: r.bankId, bankName: r.bankName || '', ownerId: r.ownerId, ownerName: r.ownerName || '', createdAt: r.createdAt || 0 });
+const bankIdsOf = r => (Array.isArray(r.bankIds) && r.bankIds.length ? r.bankIds : r.bankId ? [r.bankId] : []);
+const roomOut = r => ({
+  id: r.id, code: r.code || r.id, name: r.name, bankIds: bankIdsOf(r), bankName: (r.bankNames || [r.bankName || '']).filter(Boolean).join('、'),
+  ownerId: r.ownerId, ownerName: r.ownerName || '', createdAt: r.createdAt || 0,
+});
+export const roomForBattle = (code, r) => ({ id: code, code, name: r.name, schoolId: r.schoolId, bankIds: bankIdsOf(r) });
+export const playerOf = me => ({ uid: me.uid, studentNo: me.studentNo, name: me.name, display: me.display, photo: me.photo || '', className: me.className, schoolId: me.schoolId });
 const bankOut = b => ({ id: b.id, name: b.name, subject: b.subject || '', ownerId: b.ownerId, ownerName: b.ownerName || '', count: b.count || 0, stars: b.stars || [0, 0, 0, 0, 0], createdAt: b.createdAt || 0 });
-const gradeOut = g => ({ studentNo: g.studentNo || g.id, name: g.name, className: g.className || '', chinese: g.chinese, english: g.english, math: g.math, total: g.total, avg: g.avg, exam: g.exam || '', email: g.email || '' });
-export { statsOf };
+/** 老師、註冊組看到的成績：原始分數＋等級＋內部數值 */
+function gradeOut(g, s) {
+  const st = statsOf(g, s), lv = levelsOf(g, s);
+  return { studentNo: g.studentNo, name: g.name, className: g.className || '', chinese: g.chinese, english: g.english, math: g.math, total: g.total, avg: g.avg, avgUsed: Math.round(avgOf(g, s) * 10) / 10, exam: g.exam || '', ...st, ...lv };
+}

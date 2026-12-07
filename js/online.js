@@ -1,12 +1,12 @@
 // ─────────────────────────────────────────────────────────────
-// 學霸 XUEBA — 連線對戰（兩台裝置）
+// 學霸 XUEBA — 對戰畫面（連線對戰、對戰電腦共用）
 // 所有規則與判分都在房間伺服器；這裡只負責顯示畫面、播動畫、送出操作。
 // ─────────────────────────────────────────────────────────────
 import { esc } from './data.js';
 import { connect } from './net.js';
 import { ask } from './dialog.js';
 import {
-  cardHTML, panelHTML, battleShellHTML, setTimerUI, showReveal, showResult, makeFx, sleep, SKILLS, TYPE,
+  cardHTML, panelHTML, battleShellHTML, setTimerUI, showReveal, showResult, makeFx, fitHand, sleep, SKILLS, TYPE,
 } from './battle-ui.js';
 import { questionHTML, markAnswer } from './battle.js';
 
@@ -21,7 +21,9 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
   root.innerHTML = '<div class="online-wait panel"><div class="spinner"></div><p>連線到對戰房間…</p></div>';
   let $ = s => root.querySelector(s), FX = null;
 
-  const conn = connect('/ws/battle/' + battleId, user, {
+  const onResize = () => { if (FX && !destroyed) fitHand(root); };
+  window.addEventListener('resize', onResize);
+  const conn = connect('/ws/battle/' + battleId, {
     reconnect: true,
     onMessage: m => { queue.push(m); pump(); },
     onStatus: (s, info) => {
@@ -115,8 +117,8 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
       const c = ev.card;
       if (!ev.ok) await FX.miss(c);
       else if (c.type === 'atk') {
-        await FX.attack(ev.pi, 1 - ev.pi, c.star, ev.dmg, ev.block);
-        view.P[1 - ev.pi].hp = nextView.P[1 - ev.pi].hp; render();
+        await FX.attack(ev.pi, 1 - ev.pi, c.star, ev.hit, ev.shielded);
+        view.P[1 - ev.pi].hpPct = nextView.P[1 - ev.pi].hpPct; render();
       }
       else if (c.type === 'def') await FX.shield(ev.pi, c.star);
       else await FX.skill(c.skill === 'jam' ? 1 - ev.pi : ev.pi, c.skill, c.star);
@@ -135,7 +137,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
     else if (ev.e === 'turnStart') {
       FX.banner(`第 ${ev.turnNo} 回合`, ev.pi === me() ? '輪到你了！' : `${nextView.P[ev.pi].name} 的回合`);
     }
-    else if (ev.e === 'heal' && ev.amount > 0) FX.heal(ev.pi, ev.amount);
+    else if (ev.e === 'heal' && ev.healed) FX.heal(ev.pi);
     else if (ev.e === 'quit') FX.toastIn(ev.pi === me() ? '你離開了對戰' : '對手離開了對戰');
     else if (ev.e === 'abandon') FX.toastIn('對手離線太久，對戰結束');
   }
@@ -151,6 +153,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
     const mine = myTurn();
     $('.hand').innerHTML = view.P[m].hand.map(c => cardHTML(c, { idx: c.id, disabled: !mine || (c.type === 'atk' && view.attackUsed) })).join('');
     $('.hand').classList.toggle('waiting', !mine);
+    fitHand(root);
     $('.end-turn').disabled = !mine || !!qOpen;
     $('.turn-no').textContent = `第 ${view.turnNo} 回合`;
     $('.turn-who').textContent = view.over ? '對戰結束' : view.turn < 0 ? '公布答案中' : `${view.P[view.turn].name} 行動中`;
@@ -227,7 +230,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
       showResult($('.qlayer'), {
         win, title: view.winner < 0 ? 'DRAW' : win ? 'VICTORY' : 'DEFEAT',
         sub: (view.winner < 0 ? '對戰中止' : win ? '你贏了！' : '再接再厲！') + (reason ? `（${reason}）` : ''),
-        stats: [[view.turnNo, '回合'], [P[m].answered, '作答'], [P[m].correct, '答對'], [P[m].dmgDealt, '總傷害']],
+        stats: [[view.turnNo, '回合'], [P[m].answered, '作答'], [P[m].correct, '答對'], [P[m].answered ? Math.round(P[m].correct / P[m].answered * 100) + '%' : '—', '正確率']],
         history: review, players: P, startPi: m, showPlayerTabs: false, chooserFor: () => '你選',
         onBack: () => { destroy(); onExit?.(); },
       });
@@ -235,7 +238,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
     }, 900);
   }
 
-  function destroy() { destroyed = true; clearInterval(timer); conn.close(); }
+  function destroy() { destroyed = true; clearInterval(timer); conn.close(); window.removeEventListener('resize', onResize); }
   void TYPE; void SKILLS;
   return { destroy };
 }

@@ -1,7 +1,7 @@
 import { firebaseProjectId } from './fbconfig.js';
 // ─────────────────────────────────────────────────────────────
-// 驗證學生身分：檢查 Firebase Authentication 發的 ID Token（RS256）
-// AUTH_MODE=dev 時只接受「dev:學號」（本機模擬用），正式環境絕對不能開。
+// Gmail 登入：檢查 Firebase Authentication 發的 ID Token（RS256），取出信箱與頭像
+// AUTH_MODE=dev 時只接受「dev:信箱」（本機模擬用），正式環境絕對不能開。
 // ─────────────────────────────────────────────────────────────
 const JWK_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 let jwkCache = null;   // { keys: Map(kid → CryptoKey), exp }
@@ -25,14 +25,14 @@ async function googleKeys() {
   return map;
 }
 
-/** 回傳 { uid, email } 或丟出錯誤 */
-export async function verifyToken(token, env) {
-  if (!token) throw new Error('缺少登入憑證');
+/** 回傳 { uid, email, emailVerified, picture, name } 或丟出錯誤 */
+export async function verifyGoogleToken(token, env) {
+  if (!token) throw new Error('缺少 Google 登入憑證');
   if (env.AUTH_MODE === 'dev') {
-    // 模擬模式：dev:學號（學生）、dev:admin（註冊組）、dev:teacher（老師）
-    const m = /^dev:([A-Za-z0-9_-]{1,32})$/.exec(token);
-    if (!m) throw new Error('模擬模式的憑證格式是 dev:學號');
-    return { uid: 'dev-' + m[1], email: m[1].toLowerCase() + '@dev.local', emailVerified: true };
+    // 本機模擬：dev:信箱
+    const m = /^dev:([^@\s]+@[^@\s]+)$/.exec(token);
+    if (!m) throw new Error('模擬模式的憑證格式是 dev:信箱');
+    return { uid: 'dev-' + m[1], email: m[1].toLowerCase(), emailVerified: true, picture: '', name: '' };
   }
   const [h, p, s] = token.split('.');
   if (!s) throw new Error('憑證格式錯誤');
@@ -47,5 +47,6 @@ export async function verifyToken(token, env) {
   const pid = await firebaseProjectId(env);
   if (payload.aud !== pid || payload.iss !== `https://securetoken.google.com/${pid}`) throw new Error('憑證不屬於這個專案');
   if (!(payload.exp > now) || !(payload.iat <= now + 60) || !payload.sub) throw new Error('憑證已過期，請重新登入');
-  return { uid: payload.sub, email: payload.email || '', emailVerified: payload.email_verified === true };
+  const pic = String(payload.picture || '');
+  return { uid: payload.sub, email: String(payload.email || '').toLowerCase(), emailVerified: payload.email_verified === true, picture: /^https:\/\//.test(pic) ? pic.slice(0, 500) : '', name: String(payload.name || '') };
 }

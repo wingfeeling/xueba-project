@@ -1,141 +1,161 @@
-// ─────────────────────────────────────────────────────────────
-// 資料 API ＋ 對戰電腦 測試（需先啟動本機伺服器：npm run dev）
-//   node test/api.mjs [伺服器網址，預設 http://127.0.0.1:8787]
-// ─────────────────────────────────────────────────────────────
+// 資料 API 自動測試：架設 → 建學校 → 註冊組 → 匯入成績（自動建學生帳號）→ 登入 → 題庫 → 多題庫教室 → 對戰電腦
+//   先啟動本機伺服器（npm run dev），再執行 node test/api.mjs
 import WebSocket from 'ws';
-
-const BASE = process.argv[2] || 'http://127.0.0.1:8787';
-const WS = BASE.replace(/^http/, 'ws');
-const ORIGIN = 'http://localhost:8080';
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const BASE = process.env.BASE || 'http://127.0.0.1:8787';
+const SETUP = process.env.SETUP_CODE || 'dev-setup-code-for-local-test';
 let pass = 0, fail = 0;
-const ok = (cond, label) => { if (cond) { pass++; console.log('  ✔', label); } else { fail++; console.log('  ✘', label); } };
-const has = (o, key) => JSON.stringify(o).includes(`"${key}"`);
-
-async function api(token, method, path, body) {
-  const r = await fetch(BASE + '/api/' + path, {
-    method, headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'content-type': 'application/json', origin: ORIGIN },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: r.status, ...(await r.json()) };
+const ok = (c, m) => { if (c) { pass++; console.log('  ✔ ' + m); } else { fail++; console.log('  ✘ ' + m); } };
+async function call(method, path, body, token) {
+  const r = await fetch(`${BASE}/api/${path}`, { method, headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, ...j };
 }
-const ADMIN = 'dev:admin', TEACHER = 'dev:teacher', STU = 'dev:11201';
+const login = (school, username, password) => call('POST', 'auth/login', { school, username, password });
 
-console.log('▶ 1. 登入與身分');
-ok((await api('', 'GET', 'me')).status === 401, '沒有登入 → 401');
-const meA = await api(ADMIN, 'GET', 'me');
-ok(meA.me?.role === 'admin', '註冊組帳號 → admin');
-ok((await api(TEACHER, 'GET', 'me')).me?.role === 'teacher', '老師帳號 → teacher');
-const meS = await api(STU, 'GET', 'me');
-ok(meS.me?.role === 'student' && meS.grade?.name === '陳冠宇', '學生帳號 → 讀到自己的成績');
-ok((await api('dev:99999', 'GET', 'me')).status === 403, '不在成績檔裡的帳號 → 403');
-ok((await api(STU, 'POST', 'login')).ok, '記錄登入');
+console.log('── 架設');
+let r = await call('GET', 'setup');
+ok(r.needed === true && r.ready === true, '還沒有超級管理員、伺服器有安裝碼');
+r = await call('POST', 'setup', { code: 'wrong', username: 'boss', password: 'boss-pass-1' });
+ok(r.status === 403, '安裝碼錯誤會被拒絕');
+r = await call('POST', 'setup', { code: SETUP, username: 'boss', name: '總管', password: 'boss-pass-1' });
+ok(r.ok, '建立超級管理員');
+r = await call('POST', 'setup', { code: SETUP, username: 'boss2', password: 'boss-pass-1' });
+ok(r.status === 403, '不能再建第二個超級管理員');
+r = await login('', 'boss', 'boss-pass-1');
+ok(r.token && r.me.role === 'super', '超級管理員登入');
+const SUPER = r.token;
 
-console.log('▶ 2. 權限');
-ok((await api(STU, 'GET', 'banks')).status === 403, '學生不能看題庫（答案）');
-ok((await api(STU, 'POST', 'grades', { records: [] })).status === 403, '學生不能匯入成績');
-ok((await api(TEACHER, 'PUT', 'settings', meA.settings)).status === 403, '老師不能改數值設定');
-ok((await api(TEACHER, 'GET', 'staff')).status === 403, '老師不能管理帳號');
+console.log('── 學校與註冊組');
+r = await call('POST', 'schools', { code: 'abc', name: 'ABC 高中', regUsername: 'reg', regName: '陳組長' }, SUPER);
+ok(r.ok && r.registrar?.code?.length === 8, '建立學校＋註冊組（拿到 8 碼初始密碼）');
+const regCode = r.registrar.code;
+r = await call('POST', 'schools', { code: 'xyz', name: 'XYZ 國中', regUsername: 'reg', regName: '林組長' }, SUPER);
+ok(r.ok, '另一間學校可以用同樣的帳號名稱');
+const xyzCode = r.registrar.code;
+r = await call('GET', 'schools', null, SUPER);
+ok(r.schools?.length === 2 && r.schools[0].registrars.length === 1, '學校列表含註冊組');
+r = await login('abc', 'reg', 'wrongpass');
+ok(r.status === 403, '錯誤密碼不能登入');
+r = await login('abc', 'reg', regCode.toUpperCase());
+ok(r.token && r.me.mustChange, '初始密碼登入（大小寫不分），要求改密碼');
+let REG = r.token;
+r = await call('GET', 'banks', null, REG);
+ok(r.status === 403, '還沒改密碼不能使用其他功能');
+r = await call('POST', 'me/password', { password: 'reg-pass-1' }, REG);
+ok(r.ok && r.token, '設定自己的密碼');
+r = await call('GET', 'me', null, REG);
+ok(r.status === 401, '改密碼後舊的登入失效');
+REG = (await login('abc', 'reg', 'reg-pass-1')).token;
+ok(!!REG, '用新密碼登入');
+r = await call('GET', 'me', null, REG);
+ok(r.me.role === 'admin' && r.me.schoolName === 'ABC 高中' && r.settings.hpMul === 10, '註冊組看得到數值設定');
 
-console.log('▶ 3. 註冊組：成績、設定、老師帳號');
-const g = await api(ADMIN, 'POST', 'grades', { records: [
-  { studentNo: '11301', name: '測試甲', className: '一年三班', chinese: 90, english: 80, math: 70, total: 420, avg: 84, exam: '第二次段考', email: 'S11301@school.test' },
-  { studentNo: '11302', name: '測試乙', className: '一年三班', chinese: 60, english: 70, math: 80, total: 350, exam: '第二次段考' },
-  { studentNo: '', name: '壞資料', chinese: 1, english: 1, math: 1 },
-] });
-ok(g.saved === 2 && g.errors.length === 1, '匯入成績：2 筆成功、1 筆錯誤被擋下');
-const cls = await api(ADMIN, 'GET', 'grades?className=' + encodeURIComponent('一年三班'));
-ok(cls.students.length === 2, '依班級查到 2 位學生');
-ok((await api(ADMIN, 'GET', 'me')).settings.classes.includes('一年三班'), '班級清單自動加入「一年三班」');
-const s2 = { ...meA.settings, revealSeconds: 2, studentEmailPattern: '^s(\\d+)@school\\.test$' };
-ok((await api(ADMIN, 'PUT', 'settings', s2)).settings?.studentEmailPattern === s2.studentEmailPattern, '儲存設定（含學生信箱格式）');
-ok((await api(ADMIN, 'PUT', 'settings', { ...s2, handMin: 9 })).status === 400, '不合理的手牌設定被擋下');
-ok((await api(ADMIN, 'POST', 'staff', { email: 'NewTeacher@school.test', name: '新老師', role: 'teacher' })).ok, '新增老師帳號');
-ok((await api(ADMIN, 'GET', 'staff')).staff.some(x => x.email === 'newteacher@school.test'), '帳號列表看得到新老師（信箱轉小寫）');
-ok((await api(ADMIN, 'DELETE', 'staff/' + encodeURIComponent('newteacher@school.test'))).ok, '移除老師帳號');
+console.log('── 老師帳號');
+r = await call('POST', 'accounts', { username: 'wang', name: '王老師', email: 'wang@gmail.com' }, REG);
+ok(r.account?.code, '新增老師（含 Gmail）');
+r = await call('POST', 'accounts', { username: 'wang', name: '王老師2' }, REG);
+ok(r.status === 400, '同校帳號不能重複');
+let T = (await login('abc', 'wang', r.account?.code || '')).token;
+r = await call('POST', 'auth/google', { idToken: 'dev:wang@gmail.com' });
+ok(r.token && r.me.role === 'teacher' && !r.me.mustChange, '老師用 Gmail 登入（不用先改密碼）');
+T = r.token;
 
-console.log('▶ 4. 老師：題庫、教室');
-const qs = [];
-for (let s = 1; s <= 5; s++) for (let i = 0; i < 4; i++) qs.push({ text: `第${s}星第${i + 1}題：1+${s}=？`, options: [String(1 + s), '0', '99', '-1'], answer: 0, star: s, subject: '數學', explain: '' });
-const nb = await api(TEACHER, 'POST', 'banks', { name: '測試題庫', subject: '數學', questions: [...qs, { text: '壞題', options: ['a'], answer: 9, star: 1 }] });
-ok(nb.bank?.count === 20, '匯入題庫：20 題（壞題被擋下）');
-const full = await api(TEACHER, 'GET', 'banks/' + nb.bank.id);
-ok(full.bank.questions.length === 20 && full.bank.questions[0].answer === 0, '老師看得到題目與答案');
-const nr = await api(TEACHER, 'POST', 'rooms', { name: '測試擂台', bankId: nb.bank.id });
-ok(/^\d{6}$/.test(nr.room?.code), `建立教室，編號 #${nr.room?.code}`);
-const code = nr.room.code;
-const rs = await api(STU, 'GET', 'rooms/' + code);
-ok(rs.room?.name === '測試擂台' && rs.room.bank.count === 20 && !has(rs, 'answer') && !has(rs, 'questions'), '學生用編號進教室：看得到題數，看不到題目答案');
-ok((await api(STU, 'GET', 'rooms?q=' + encodeURIComponent('測試'))).rooms.some(r => r.code === code), '學生用名稱搜尋得到教室');
-ok((await api(TEACHER, 'GET', 'rooms')).rooms.some(r => r.code === code), '老師的教室列表有這個教室');
-ok((await api(ADMIN, 'DELETE', 'rooms/999999')).status === 404, '刪除不存在的教室 → 404');
-ok((await api(STU, 'POST', 'rooms/' + code + '/enter', { roomName: '測試擂台' })).ok, '記錄進入教室');
+console.log('── 匯入成績（自動建立學生帳號）');
+const recs = [
+  { studentNo: '11201', name: '陳冠宇', className: '一年一班', chinese: 95, english: 88, math: 72, avg: 85, email: 'chen@gmail.com' },
+  { studentNo: '11202', name: '林欣妤', className: '一年一班', chinese: 9, english: 5, math: 100, avg: 100 },
+  { studentNo: '11203', name: '張', className: '一年二班', chinese: 50, english: 50, math: 50 },
+  { studentNo: 'wang', name: '撞名', className: '一年二班', chinese: 50, english: 50, math: 50 },
+];
+r = await call('POST', 'grades', { records: recs }, REG);
+ok(r.saved === 3 && r.created.length === 3 && r.errors.length === 1, `匯入 3 人、擋下和老師帳號撞名的 1 人（${r.errors[0]}）`);
+const codes = Object.fromEntries(r.created.map(x => [x.studentNo, x.code]));
+r = await call('POST', 'grades', { records: [{ ...recs[0], math: 80 }] }, REG);
+ok(r.saved === 1 && r.created.length === 0, '再次匯入同學號只更新成績，不重建帳號');
+r = await call('GET', 'grades?className=' + encodeURIComponent('一年一班'), null, REG);
+const g1 = r.students?.find(x => x.studentNo === '11202');
+ok(g1 && g1.atkLv === 1 && g1.defLv === 10 && g1.hpLv === 10 && g1.atk === 7, '註冊組看得到等級與內部數值（攻 7 → Lv.1、數學 100 → Lv.10）');
+r = await call('GET', 'accounts/codes?className=' + encodeURIComponent('一年一班'), null, REG);
+ok(r.list?.length === 2 && r.list.find(x => x.studentNo === '11202').code === codes['11202'], '可以重新下載初始密碼');
 
-console.log('▶ 5. 對戰電腦（電腦對手在伺服器上）');
-const ab = await api(STU, 'POST', 'battle/ai', { roomCode: code });
-ok(/^[0-9a-f-]{36}$/.test(ab.battleId), '開好對戰電腦的房間');
-const ws = new WebSocket(`${WS}/ws/battle/${ab.battleId}?token=${encodeURIComponent(STU)}`, { headers: { origin: ORIGIN } });
-const inbox = []; let view = null, review = null, mode = null;
-let sawAiCard = false, aiOpenHasAnswer = false;
-ws.on('message', d => { const m = JSON.parse(d.toString()); inbox.push(m); if (m.t === 'update' && m.events.some(e => e.e === 'card' && e.pi === 1)) sawAiCard = true; if (m.t === 'oppOpen' && has(m, 'answer')) aiOpenHasAnswer = true; if (m.view) view = m.view; if (m.review) review = m.review; if (m.mode) mode = m.mode; });
-await new Promise((res, rej) => { ws.on('open', res); ws.on('error', rej); });
-const send = o => ws.send(JSON.stringify(o));
-const waitFor = async (pred, ms = 15000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const i = inbox.findIndex(pred); if (i >= 0) return inbox.splice(i, 1)[0]; await sleep(50); } throw new Error('等待逾時'); };
-await waitFor(m => m.t === 'state');
-ok(mode === 'ai' && view.P[1].name === '電腦對手' && view.P[1].ai, '對手是「電腦對手」');
-ok(view.P[1].hp === view.P[0].hp && view.P[0].hp === 824, `電腦的數值和自己一樣（HP ${view.P[0].hp}）`);
-ok(!has(view, 'answer'), '畫面資料裡沒有答案');
-let sawAiOpen = false, turns = 0;
-const learned = new Map();
-while (!view.over && turns < 80) {
-  turns++;
-  if (view.turn === 1) {   // 電腦的回合：等它自己出牌、結束
-    const m = await waitFor(x => x.t === 'oppOpen' || (x.t === 'update' && (x.events.some(e => e.e === 'turnEnd') || x.view.over)), 30000);
-    if (m.t === 'oppOpen') { sawAiOpen = true; continue; }
-    continue;
-  }
-  await sleep(Math.max(0, view.revealUntil - view.serverNow) + 60);
-  inbox.length = 0; send({ t: 'sync' }); await waitFor(m => m.t === 'state');
-  if (view.over || view.turn !== 0) continue;
-  const hand = view.P[0].hand;
-  const plays = [hand.find(x => x.type === 'def'), hand.find(x => x.type === 'skl'), hand.find(x => x.type === 'atk')].filter(Boolean);
-  for (const c of plays) {
-    if (view.over) break;
-    send({ t: 'open', card: c.id }); const r = await waitFor(m => m.t === 'opened' || m.t === 'error');
-    if (r.t === 'error') { if (process.env.DBG) console.log('    open error', r.code, r.msg); continue; }
-    send({ t: 'answer', card: c.id, k: learned.get(c.q.text) ?? 0 });
-    const u = await waitFor(m => m.t === 'update' || m.t === 'error');
-    const ce = u.events?.find(e => e.e === 'card'); if (ce) learned.set(c.q.text, ce.answer);
-  }
-  if (!view.over) { send({ t: 'end' }); await waitFor(m => m.t === 'update' && m.events.some(e => e.e === 'turnEnd')); }
-}
-ok(sawAiOpen && !aiOpenHasAnswer, '看得到電腦「作答中」的題目，但沒有答案');
-ok(sawAiCard, '電腦會自己答題、出牌');
-if (process.env.DBG) console.log('    end', view.endReason, view.P.map(p => p.answered + '/' + p.hp));
-ok(view.over && view.winner >= 0, `第 ${view.turnNo} 回合分出勝負：${view.P[view.winner]?.name} 獲勝`);
-await sleep(800);
-const rec = await (await fetch(`${BASE}/dev/record/${ab.battleId}`)).json();
-ok(rec?.mode === 'ai' && rec.answers.length && rec.answers.every(a => a.studentNo === '11201'), `對戰紀錄只記學生本人的作答（${rec?.answers.length} 題），電腦的不算`);
-console.log(`    （本場 ${view.turnNo} 回合，房間儲存寫入約 ${rec._rows} 筆）`);
-ws.close();
+console.log('── 學生');
+r = await login('abc', '11201', codes['11201']);
+let S1 = r.token;
+ok(r.me.display === '陳○宇', '學生名字第二個字顯示 ○');
+await call('POST', 'me/password', { password: 'stu-pass-1' }, S1).then(x => { S1 = x.token; });
+r = await call('GET', 'me', null, S1);
+ok(r.levels && r.levels.atkLv === 10 && r.levels.defLv === 9 && r.levels.hpLv === 9 && r.levels.atk === undefined, '學生只拿到等級（攻 Lv.10、防 Lv.9、血 Lv.9）');
+ok(r.settings.hpMul === undefined && r.grade === undefined, '學生拿不到公式設定和原始分數');
+r = await call('PUT', 'me/nickname', { nickname: '冠軍宇宙' }, S1);
+ok(r.ok && r.display === '冠軍宇宙', '設定暱稱');
+r = await call('PUT', 'me/nickname', { nickname: '智障' }, S1);
+ok(r.status === 400, '不適當的暱稱會被擋');
+r = await call('POST', 'auth/google', { idToken: 'dev:chen@gmail.com' });
+ok(r.token && r.me.display === '冠軍宇宙', '學生用註冊組登記的 Gmail 登入');
+r = await call('POST', 'auth/google', { idToken: 'dev:nobody@gmail.com' });
+ok(r.status === 403, '沒綁定的 Gmail 不能登入');
+let S2 = (await login('abc', '11202', codes['11202'])).token;
+r = await call('POST', 'me/google', { idToken: 'dev:lin@gmail.com' }, S2);
+ok(r.ok, '學生自己綁定 Gmail');
+S2 = (await call('POST', 'me/password', { password: 'stu-pass-2' }, S2)).token;
+r = await call('GET', 'banks', null, S1);
+ok(r.status === 403, '學生不能看題庫');
 
-console.log('▶ 6. 學習分析');
-const an = await api(TEACHER, 'GET', 'analytics?roomCode=' + code + '&days=7');
-ok(an.battles?.length === 1 && an.battles[0].answers.length === rec.answers.length, '依教室查到這場對戰與每一題');
-const an2 = await api(TEACHER, 'GET', 'analytics?className=' + encodeURIComponent('一年一班') + '&days=7');
-const st = an2.stats?.['11201'];
-ok(st && st.battles >= 1 && st.loginCount >= 1 && st.answered >= rec.answers.length, `陳冠宇的累計統計：${st?.battles} 場、作答 ${st?.answered} 題、登入 ${st?.loginCount} 次`);
-const lg = await api(TEACHER, 'GET', 'students/11201/logs');
-ok(lg.logs.some(l => l.type === 'login') && lg.logs.some(l => l.type === 'enter_room') && lg.battles.length >= 1, '學生紀錄：登入、進入教室、對戰');
-ok((await api(STU, 'GET', 'analytics?className=x')).status === 403, '學生不能看學習分析');
+console.log('── 跨校隔離');
+const X = (await login('xyz', 'reg', xyzCode)).token;
+const X2 = (await call('POST', 'me/password', { password: 'xyz-pass-1' }, X)).token;
+r = await call('GET', 'grades?no=11201', null, X2);
+ok(r.students?.length === 0, '別校看不到這間學校的成績');
 
-console.log('▶ 7. 資料備份');
-const ex = await api(ADMIN, 'GET', 'admin/export');
-ok(ex.format === 'xueba-cloud-backup' && ex.grades['11301'] && ex.bankSecrets[nb.bank.id], '匯出雲端備份（含成績與題庫）');
-const im = await api(ADMIN, 'POST', 'admin/import', { backup: { version: 1, banks: [{ id: 'b1', name: '舊題庫', questions: qs.slice(0, 5) }], rooms: [{ code: '777777', name: '舊教室', bankId: 'b1' }], settings: { hpMul: 10 } } });
-ok(im.report?.banks === 1 && im.report.rooms === 1, '試玩版備份搬上雲端：題庫 1、教室 1');
-ok((await api(STU, 'GET', 'rooms/777777')).room?.name === '舊教室', '搬上來的教室可以用原本的編號進入');
-ok((await api(TEACHER, 'DELETE', 'banks/' + nb.bank.id)).ok, '老師刪除自己的題庫');
+console.log('── 題庫與多題庫教室');
+const q = (t, star) => ({ text: t, options: ['甲', '乙', '丙', '丁'], answer: 0, star });
+r = await call('POST', 'banks', { name: '汽車', subject: '汽修', questions: [q('A1', 1), q('A2', 2), q('A3', 3)] }, T);
+const b1 = r.bank?.id; ok(b1, '老師匯入題庫一');
+r = await call('POST', 'banks', { name: '機車', subject: '機修', questions: [q('B1', 4), q('B2', 5)] }, T);
+const b2 = r.bank?.id; ok(b2, '老師匯入題庫二');
+r = await call('POST', 'rooms', { name: '修護擂台', bankIds: [b1, b2] }, T);
+const code = r.room?.code; ok(code && r.room.bankIds.length === 2, '建立教室時選兩個題庫');
+r = await call('GET', 'rooms/' + code, null, S1);
+ok(r.room?.bank.count === 5 && r.room.bank.stars.join() === '1,1,1,1,1', '學生看到合併後的題目數與星級分布');
+r = await call('GET', 'rooms/' + code, null, X2);
+ok(r.status === 404, '別校找不到這個教室');
+r = await call('GET', 'rooms?q=' + encodeURIComponent('修護'), null, S2);
+ok(r.rooms?.length === 1, '用名稱搜尋教室');
+
+console.log('── 對戰電腦');
+r = await call('POST', 'battle/ai', { roomCode: code }, S1);
+ok(r.battleId, '開始對戰電腦');
+const state = await new Promise((res, rej) => {
+  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws/battle/${r.battleId}?token=${encodeURIComponent(S1)}`, { headers: { origin: BASE } });
+  ws.on('message', m => { const x = JSON.parse(m); if (x.t === 'state') { ws.close(); res(x); } });
+  ws.on('error', rej); setTimeout(() => rej(new Error('timeout')), 8000);
+});
+const P = state.view.P;
+ok(P[0].name === '冠軍宇宙' && P[1].name === '電腦對手', '對戰畫面顯示暱稱');
+ok(P[0].hp === undefined && P[0].atk === undefined && P[0].def === undefined && P[0].hpPct === 100 && P[0].atkLv === 10, '對戰畫面沒有血量、攻擊、防禦數字，只有等級與百分比');
+ok(P[0].hand.length >= 3 && P[0].hand.every(c => c.q && c.q.answer === undefined), '手牌沒有答案');
+
+console.log('── 帳號管理');
+r = await call('GET', 'accounts?role=student&className=' + encodeURIComponent('一年一班'), null, REG);
+const a1 = r.accounts?.find(x => x.studentNo === '11201');
+ok(a1 && a1.nickname === '冠軍宇宙' && a1.email === 'chen@gmail.com', '註冊組看得到學生暱稱與信箱');
+r = await call('PUT', 'accounts/' + a1.id, { clearNickname: true }, REG);
+ok(r.ok, '註冊組清除不當暱稱');
+r = await call('POST', 'accounts/' + a1.id + '/reset', null, REG);
+ok(r.code?.length === 8, '註冊組重設學生密碼');
+r = await call('GET', 'me', null, S1);
+ok(r.status === 401, '重設後學生的登入失效');
+r = await login('abc', '11201', 'stu-pass-1');
+ok(r.status === 403, '舊密碼不能用');
+r = await call('PUT', 'accounts/' + a1.id, { disabled: true }, X2);
+ok(r.status === 404, '別校註冊組不能管這個帳號');
+r = await call('GET', 'accounts', null, T);
+ok(r.status === 403, '老師不能管理帳號');
+
+console.log('── 密碼錯太多次');
+for (let i = 0; i < 8; i++) await login('abc', '11202', 'bad' + i);
+r = await login('abc', '11202', 'stu-pass-2');
+ok(r.status === 403 && /分鐘/.test(r.error), '錯 8 次後暫時鎖住');
 
 console.log(`\n結果：${pass} 項通過，${fail} 項失敗`);
 process.exit(fail ? 1 : 0);

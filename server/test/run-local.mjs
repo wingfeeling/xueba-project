@@ -10,8 +10,8 @@ let up = false;
 for (let i = 0; i < 60 && !up; i++) { await sleep(1000); try { up = (await fetch('http://127.0.0.1:8787/health')).ok; } catch { } }
 if (!up) { console.log('本機伺服器啟動失敗：\n' + out.slice(-2000)); stop(); process.exit(1); }
 let code = 0;
-for (const t of ['./sim.mjs', './api.mjs']) {   // 連線對戰 → 資料 API 與對戰電腦
-  console.log(`\n══ ${t === './sim.mjs' ? '連線對戰（兩台裝置）' : '資料 API ＋ 對戰電腦'} ══`);
+for (const t of ['./api.mjs', './sim.mjs']) {   // 帳號與資料 API → 連線對戰
+  console.log(`\n══ ${t === './sim.mjs' ? '連線對戰（兩台裝置）' : '帳號、資料 API ＋ 對戰電腦'} ══`);
   const p = spawn(process.execPath, [new URL(t, import.meta.url).pathname], { stdio: 'inherit' });
   code = (await new Promise(r => p.on('exit', r))) || code;
 }

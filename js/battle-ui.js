@@ -1,6 +1,7 @@
 // ─────────────────────────────────────────────────────────────
-// 學霸 XUEBA — 對戰畫面共用元件（單機對戰與連線對戰共用）
+// 學霸 XUEBA — 對戰畫面元件
 // 卡牌、玩家面板、特效動畫、答案公布、賽後回顧
+// 學生的畫面只顯示等級與血條，不顯示血量、攻擊力、防禦力、傷害的數字
 // ─────────────────────────────────────────────────────────────
 import { esc } from './data.js';
 
@@ -17,8 +18,8 @@ export const TYPE = {
 export const SKILLS = {
   draw: { name: '增援', icon: '🃏', desc: s => `下回合手牌上限 +${s >= 4 ? 2 : 1}` },
   jam: { name: '干擾', icon: '🌀', desc: s => `對手下回合手牌上限 −${s >= 4 ? 2 : 1}` },
-  heal: { name: '治癒', icon: '💚', desc: s => `下回合回復「攻擊力×${s}」血量` },
-  power: { name: '強化', icon: '🔥', desc: s => `下回合攻擊力 +${s * 10}%` },
+  heal: { name: '治癒', icon: '💚', desc: s => `下回合回復血量（${s}★，星級越高回越多）` },
+  power: { name: '強化', icon: '🔥', desc: s => `下回合攻擊提升（${s}★，星級越高越強）` },
 };
 
 export function excerpt(t, n = 26) {
@@ -28,8 +29,8 @@ export function excerpt(t, n = 26) {
 
 export function cardHTML(c, { idx = '', disabled = false, big = false } = {}) {
   const stars = '★'.repeat(c.star) + '<i>' + '★'.repeat(5 - c.star) + '</i>';
-  const foot = c.type === 'atk' ? `⚔ 攻擊 ×${c.star}`
-    : c.type === 'def' ? `🛡 防禦 ×${c.star}`
+  const foot = c.type === 'atk' ? `⚔ 攻擊 ${c.star}★`
+    : c.type === 'def' ? `🛡 防禦 ${c.star}★`
       : `${SKILLS[c.skill].icon} ${SKILLS[c.skill].name}`;
   return `<button class="card t-${c.type} s${c.star}${disabled ? ' disabled' : ''}${big ? ' big' : ''}" data-idx="${idx}" type="button" title="${esc(c.type === 'skl' ? SKILLS[c.skill].desc(c.star) : TYPE[c.type].name + '卡')}">
     <span class="c-type">${TYPE[c.type].ch}</span>
@@ -41,31 +42,62 @@ export function cardHTML(c, { idx = '', disabled = false, big = false } = {}) {
 }
 
 function hueOf(s) { let h = 0; for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) % 360; return h; }
-export function avatarHTML(name, cls = '') {
-  return `<div class="avatar ${cls}" style="--h:${hueOf(name)}"><span>${esc(String(name || '?').slice(-2, -1) || name[0])}</span></div>`;
+/** 頭像：有 Gmail 照片就用照片，沒有就用名字的一個字 */
+export function avatarHTML(name, cls = '', photo = '') {
+  const n = String(name || '?');
+  const ch = n.includes('○') ? [...n].pop() : [...n][0] || '?';
+  const img = /^https:\/\//.test(photo || '') ? `<img src="${esc(photo)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove()">` : '';
+  return `<div class="avatar ${cls}" style="--h:${hueOf(n)}"><span>${esc(ch)}</span>${img}</div>`;
+}
+/** 等級標籤：⚔ 攻擊 Lv.8 */
+export function levelHTML(kind, lv) {
+  const t = { atk: ['⚔', '攻擊'], def: ['🛡', '防禦'], hp: ['❤', '血量'] }[kind];
+  return `<span class="lv ${kind}">${t[0]} ${t[1]} <b>Lv.${lv || 1}</b></span>`;
 }
 
-/** 玩家面板。p 需要：name, className, hp, maxHp, atk, def, defStar, cur, next；handCount 為手牌張數 */
+/** 玩家面板。p 需要：name, className, photo, hpPct, hpLv, atkLv, defLv, defStar, cur, next；handCount 為手牌張數 */
 export function panelHTML(p, { active, top, handCount, tag = '', status = '' }) {
-  const pct = clamp(p.hp / p.maxHp * 100, 0, 100);
+  const pct = clamp(Number(p.hpPct) || 0, 0, 100);
   const chips = [];
   if (p.defStar) chips.push(`<span class="eff def">🛡 防禦 ${p.defStar}★ 生效中</span>`);
-  if (p.cur.atkBuff) chips.push(`<span class="eff pow">🔥 攻擊 +${Math.round(p.cur.atkBuff * 100)}%</span>`);
-  if (p.next.handDelta > 0) chips.push(`<span class="eff skl">🃏 下回合手牌 +${p.next.handDelta}</span>`);
-  if (p.next.handDelta < 0) chips.push(`<span class="eff bad">🌀 下回合手牌 ${p.next.handDelta}</span>`);
-  if (p.next.heal) chips.push(`<span class="eff heal">💚 下回合 +${p.next.heal} HP</span>`);
-  if (p.next.atkBuff) chips.push(`<span class="eff pow">🔥 下回合攻擊 +${Math.round(p.next.atkBuff * 100)}%</span>`);
+  if (p.cur?.atkBuff) chips.push('<span class="eff pow">🔥 攻擊強化中</span>');
+  if (p.next?.handDelta > 0) chips.push(`<span class="eff skl">🃏 下回合手牌 +${p.next.handDelta}</span>`);
+  if (p.next?.handDelta < 0) chips.push(`<span class="eff bad">🌀 下回合手牌 ${p.next.handDelta}</span>`);
+  if (p.next?.heal) chips.push('<span class="eff heal">💚 下回合回復血量</span>');
+  if (p.next?.atkBuff) chips.push('<span class="eff pow">🔥 下回合攻擊提升</span>');
   return `
     <div class="p-row ${active ? 'active' : ''}">
-      ${avatarHTML(p.name, p.defStar ? 'shielded' : '')}
+      ${avatarHTML(p.name, p.defStar ? 'shielded' : '', p.photo)}
       <div class="p-info">
-        <div class="p-name">${esc(p.name)} <small>${esc(p.className || '')}${tag}</small>${active ? '<span class="your-turn">行動中</span>' : ''}${status}</div>
-        <div class="hpbar ${pct < 25 ? 'low' : ''}"><div class="hp-fill" style="width:${pct}%"></div><span>HP ${p.hp.toLocaleString()} / ${p.maxHp.toLocaleString()}</span></div>
-        <div class="p-stats"><span class="st atk">⚔ 攻擊 ${p.atk}</span><span class="st def">🛡 防禦 ${p.def}</span><span class="st">🂠 手牌 ${handCount}</span></div>
+        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${esc(p.className || '')}${tag}</small>${active ? '<span class="your-turn">行動中</span>' : ''}${status}</div>
+        <div class="hpbar ${pct < 25 ? 'low' : ''}" title="血量"><div class="hp-fill" style="width:${pct}%"></div></div>
+        <div class="p-stats">${levelHTML('hp', p.hpLv)}${levelHTML('atk', p.atkLv)}${levelHTML('def', p.defLv)}<span class="st">🂠 手牌 ${handCount}</span></div>
         <div class="effs">${chips.join('')}</div>
       </div>
       ${top ? `<div class="backs">${Array.from({ length: handCount }, () => '<i></i>').join('')}</div>` : ''}
     </div>`;
+}
+
+/**
+ * 手牌大小自動調整：依手牌區的寬高與張數，算出最大的卡牌尺寸（必要時排成兩排），
+ * 電腦和手機都不用捲動就能看到全部手牌。
+ */
+export function fitHand(root) {
+  const wrap = root.querySelector('.hand-wrap'), hand = root.querySelector('.hand');
+  if (!wrap || !hand) return;
+  const n = hand.children.length || 1;
+  const W = wrap.clientWidth - 8, H = wrap.clientHeight - 14;
+  if (W <= 0 || H <= 0) return;
+  const gap = 8, ratio = 168 / 118;
+  let best = 0, bestCols = n;
+  for (let cols = n; cols >= Math.ceil(n / 3); cols--) {
+    const rows = Math.ceil(n / cols);
+    const w = Math.min((W - gap * (cols - 1)) / cols, ((H - gap * (rows - 1)) / rows) / ratio);
+    if (w > best + 0.5) { best = w; bestCols = cols; }
+  }
+  const w = clamp(best, 56, 132);
+  hand.style.setProperty('--cw', w.toFixed(1) + 'px');
+  hand.style.maxWidth = (bestCols * (w + gap)) + 'px';
 }
 
 /** 對戰畫面骨架 */
@@ -221,7 +253,8 @@ export function makeFx(root) {
     const el = document.createElement('div'); el.className = 'b-toast'; el.textContent = t;
     fx().appendChild(el); setTimeout(() => el.remove(), 1600);
   }
-  async function attack(from, to, star, dmg, block) {
+  /** hit：'hit' 命中、'crit' 重擊、'blocked' 完全擋下；shielded：對方有防禦 */
+  async function attack(from, to, star, hit, shielded) {
     const a = centerOf(from), b = centerOf(to);
     const size = 26 + star * 8;
     const n = Math.min(star, 3);
@@ -245,14 +278,14 @@ export function makeFx(root) {
       sl.style.animationDelay = (k * 70) + 'ms';
       setTimeout(() => sl.remove(), 700 + k * 70);
     }
-    if (block > 0) {
+    if (shielded) {
       const sh = addFx('shield-break', b.x, b.y); setTimeout(() => sh.remove(), 800);
-      setTimeout(() => floatNum(to, `🛡 −${block}`, 'blk'), 150);
+      if (hit !== 'blocked') setTimeout(() => floatNum(to, '🛡 減傷', 'blk'), 150);
     }
     hitPanel(to, 'hit');
     B.classList.remove('flash'); void B.offsetWidth; B.classList.add('flash');
     if (star >= 4) { B.classList.remove('quake'); void B.offsetWidth; B.classList.add('quake'); }
-    floatNum(to, dmg > 0 ? `−${dmg}` : '擋下了！', dmg > 0 ? 'dmg' : 'blk big');
+    floatNum(to, hit === 'blocked' ? '擋下了！' : hit === 'crit' ? '重擊！' : '命中！', hit === 'blocked' ? 'blk big' : hit === 'crit' ? 'dmg crit' : 'dmg');
     await sleep(650);
   }
   async function shield(i, star) {
@@ -279,14 +312,14 @@ export function makeFx(root) {
     if (kind === 'jam') hitPanel(i, 'dizzy');
     await sleep(1300); el.remove();
   }
-  function heal(i, amount) {
+  function heal(i) {
     const c = centerOf(i);
     for (let k = 0; k < 14; k++) {
       const sp = addFx('spark heal', c.x + rand(100) - 50, c.y + rand(30));
       sp.style.animationDelay = rand(400) + 'ms';
       setTimeout(() => sp.remove(), 1600);
     }
-    floatNum(i, `+${amount}`, 'heal');
+    floatNum(i, '回復！', 'heal');
   }
   async function miss(c) {
     const st = root.querySelector('.stage');
@@ -294,7 +327,7 @@ export function makeFx(root) {
     await sleep(1000); st.innerHTML = '';
   }
   function confetti() {
-    const colors = ['#ffd23f', '#ff4d6d', '#4cc9f0', '#b388ff', '#64f58d'];
+    const colors = ['#ffb703', '#ef476f', '#118ab2', '#8e6cf0', '#06d6a0'];
     for (let k = 0; k < 70; k++) {
       const el = addFx('confetti', rand(B.clientWidth), -20);
       el.style.background = colors[k % colors.length];

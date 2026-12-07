@@ -23,9 +23,9 @@ binding = "DB"
 database_name = "xueba-db"
 # database_id = "貼上資料庫 ID"
 
-# 正式環境只需要在 Cloudflare 網頁設定一個變數：Workers & Pages › xueba › 設定 › 變數和機密
-#   ADMIN_EMAILS（文字）：第一位註冊組的學校信箱（多位用逗號分隔）
-# Firebase 專案 ID 會直接從 site-config.js 讀取，不用另外設定。
+# 正式環境只需要在 Cloudflare 網頁設定一個「秘密」：Workers & Pages › xueba › 設定 › 變數和機密
+#   SETUP_CODE（秘密）：安裝碼，至少 16 個字。用來建立超級管理員、產生各帳號的初始密碼。
+# Gmail 登入用的 Firebase 專案 ID 會直接從 site-config.js 讀取，不用另外設定。
 
 [[durable_objects.bindings]]
 name = "LOBBY"

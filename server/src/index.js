@@ -6,10 +6,9 @@
 //   GET  /ws/lobby/:教室編號?token=…   教室大廳（線上名單、挑戰）
 //   GET  /ws/battle/:對戰ID?token=…    對戰房間
 // ─────────────────────────────────────────────────────────────
-import { verifyToken } from './auth.js';
 import { Store } from './db.js';
-import { whoami } from './identity.js';
-import { handleApi } from './api.js';
+import { currentUser } from './session.js';
+import { handleApi, playerOf } from './api.js';
 import { firebaseProjectId as fbProjectId } from './fbconfig.js';
 export { Lobby } from './lobby.js';
 export { BattleRoom } from './battle.js';
@@ -39,11 +38,11 @@ export default {
       let firebaseProjectId = null, database = false;
       try { firebaseProjectId = await fbProjectId(env); } catch { }
       try { await new Store(env).get('settings/game'); database = true; } catch { }
-      return json({ ok: true, mode: env.AUTH_MODE === 'dev' ? 'dev' : 'production', database, firebaseProjectId, adminEmailsSet: !!env.ADMIN_EMAILS }, 200, origin);
+      return json({ ok: true, mode: env.AUTH_MODE === 'dev' ? 'dev' : 'production', database, setupCodeSet: !!env.SETUP_CODE, googleLogin: !!firebaseProjectId }, 200, origin);
     }
 
     // 本機模擬專用：查看某場對戰寫進資料庫的紀錄
-    if (parts[0] === 'dev' && parts[1] === 'record' && env.AUTH_MODE === 'dev' && env.DATA_MODE === 'mock') {
+    if (parts[0] === 'dev' && parts[1] === 'record' && env.AUTH_MODE === 'dev') {
       const stub = env.BATTLE.get(env.BATTLE.idFromName(parts[2] || ''));
       return json(await stub.devRecord(), 200, origin);
     }
@@ -61,24 +60,24 @@ export default {
     // 只接受學校網站來的連線（防止其他網站冒用學生的登入）
     if (!origin) return json({ error: '來源網站不在允許清單' }, 403);
 
-    let who;
-    try { who = await verifyToken(url.searchParams.get('token'), env); }
-    catch (e) { return json({ error: e.message }, 401, origin); }
+    // 登入憑證放在網址的 token 參數（瀏覽器的 WebSocket 不能自訂標頭）
+    const user = await currentUser(new Store(env), url.searchParams.get('token') || '');
+    if (!user) return json({ error: '登入已過期，請重新登入' }, 401, origin);
+    if (user.mustChange) return json({ error: '請先設定自己的密碼' }, 403, origin);
 
     if (parts[1] === 'lobby') {
       const code = parts[2];
       if (!/^\d{6}$/.test(code)) return json({ error: '教室編號是 6 位數字' }, 400, origin);
-      const user = await whoami(who, env, new Store(env));
-      if (!user || user.role !== 'student') return json({ error: '這個帳號找不到對應的學號，請用學校帳號登入，或請註冊組確認' }, 403, origin);
+      if (user.role !== 'student') return json({ error: '只有學生可以進入對戰大廳' }, 403, origin);
       const h = new Headers(req.headers);
-      h.set('x-xueba-user', encodeURIComponent(JSON.stringify({ uid: user.uid, studentNo: user.studentNo, name: user.name, className: user.className })));
+      h.set('x-xueba-user', encodeURIComponent(JSON.stringify(playerOf(user))));
       const stub = env.LOBBY.get(env.LOBBY.idFromName(code));
       return stub.fetch(new Request(req.url, { headers: h }));
     }
 
     const battleId = parts[2];
     if (!/^[0-9a-f-]{36}$/.test(battleId)) return json({ error: '對戰編號錯誤' }, 400, origin);
-    const h = new Headers(req.headers); h.set('x-xueba-user', encodeURIComponent(JSON.stringify({ uid: who.uid })));
+    const h = new Headers(req.headers); h.set('x-xueba-user', encodeURIComponent(JSON.stringify({ uid: user.uid })));
     const stub = env.BATTLE.get(env.BATTLE.idFromName(battleId));
     return stub.fetch(new Request(req.url, { headers: h }));
   },

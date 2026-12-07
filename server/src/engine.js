@@ -2,9 +2,10 @@
 // 學霸 XUEBA — 對戰規則引擎（伺服器權威版）
 // 純函式、不碰網路與儲存；房間伺服器（BattleRoom）呼叫它來改變狀態。
 // 正確答案只存在這裡與房間伺服器內，送給學生的畫面資料一律去掉答案。
+// 血量、攻擊力、防禦力、傷害的實際數字也只在這裡計算，學生的畫面只拿到等級與血量百分比。
 // ─────────────────────────────────────────────────────────────
 
-import { DEFAULT_SETTINGS, statsOf } from '../../js/formula.js';
+import { DEFAULT_SETTINGS, statsOf, levelsOf } from './formula.js';
 export { DEFAULT_SETTINGS, statsOf };
 
 const STAR_W = { 1: 30, 2: 27, 3: 21, 4: 14, 5: 8 };
@@ -36,10 +37,10 @@ export function createGame({ players, bank, settings, now, rng = Math.random }) 
     seq: 0, cardSeq: 0, usedQ: [], history: [], log: [],
     starsAvail: [...new Set(qs.map(q => q.star))].sort(),
     P: players.map(p => {
-      const st = statsOf(p.grade, S);
+      const st = statsOf(p.grade, S), lv = levelsOf(p.grade, S);
       return {
-        uid: p.uid, studentNo: p.studentNo, name: p.name, className: p.className || '', ai: !!p.ai,
-        hp: st.hp, maxHp: st.hp, atk: st.atk, def: st.def,
+        uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className || '', ai: !!p.ai,
+        hp: st.hp, maxHp: st.hp, atk: st.atk, def: st.def, ...lv,
         hand: [], handLimit: S.handSize, defStar: 0,
         next: { handDelta: 0, heal: 0, atkBuff: 0 }, cur: { atkBuff: 0 },
         answered: 0, correct: 0, dmgDealt: 0,
@@ -93,12 +94,12 @@ function startTurn(g, qs, now, rng, events) {
   refill(g, p, qs, rng);
   if (n.heal) {
     const before = p.hp; p.hp = Math.min(p.maxHp, p.hp + n.heal);
-    events.push({ e: 'heal', pi: g.turn, amount: p.hp - before });
-    pushLog(g, p.hp > before ? `💚 ${p.name} 回復 ${p.hp - before} HP` : `💚 ${p.name} 治癒生效，但血量已滿`, 'good');
+    events.push({ e: 'heal', pi: g.turn, healed: p.hp > before });
+    pushLog(g, p.hp > before ? `💚 ${p.display} 回復了血量` : `💚 ${p.display} 治癒生效，但血量已滿`, 'good');
   }
-  if (discarded) pushLog(g, `🌀 ${p.name} 受到干擾，棄掉 ${discarded} 張手牌`, 'bad');
-  if (n.handDelta > 0) pushLog(g, `🃏 ${p.name} 增援生效，手牌上限 ${p.handLimit}`, 'good');
-  if (n.atkBuff) pushLog(g, `🔥 ${p.name} 強化生效，攻擊力 +${Math.round(n.atkBuff * 100)}%`, 'good');
+  if (discarded) pushLog(g, `🌀 ${p.display} 受到干擾，棄掉 ${discarded} 張手牌`, 'bad');
+  if (n.handDelta > 0) pushLog(g, `🃏 ${p.display} 增援生效，手牌上限 ${p.handLimit}`, 'good');
+  if (n.atkBuff) pushLog(g, `🔥 ${p.display} 強化生效，這回合攻擊提升`, 'good');
   events.push({ e: 'turnStart', pi: g.turn, turnNo: g.turnNo });
 }
 
@@ -137,18 +138,20 @@ export function answerCard(g, qmap, pi, cardId, chosen, openedAt, now) {
 
   const ev = { e: 'card', pi, card: publicCard(c, qmap), ok, chosen: k, answer: q.answer, explain: q.explain || '' };
   if (!ok) {
-    pushLog(g, `✘ ${p.name} 答錯，${{ atk: '攻擊', def: '防禦', skl: '技能' }[c.type]}牌失效`, 'bad');
+    pushLog(g, `✘ ${p.display} 答錯，${{ atk: '攻擊', def: '防禦', skl: '技能' }[c.type]}牌失效`, 'bad');
   } else if (c.type === 'atk') {
     const atk = Math.round(p.atk * (1 + p.cur.atkBuff));
     const raw = atk * c.star, block = o.def * o.defStar;
     const dmg = Math.max(0, raw - block);
     o.hp = Math.max(0, o.hp - dmg); p.dmgDealt += dmg;
-    Object.assign(ev, { atk, block, dmg, oppDefStar: o.defStar });
-    pushLog(g, `⚔ ${p.name} 攻擊！${atk} × ${c.star}★ − ${o.defStar ? `${o.def} × ${o.defStar}★` : '0'} = ${dmg}`, 'atk');
+    // 畫面只拿到「打中的程度」，不拿到傷害數字
+    const hit = dmg <= 0 ? 'blocked' : dmg >= o.maxHp * 0.2 ? 'crit' : 'hit';
+    Object.assign(ev, { hit, shielded: block > 0 });
+    pushLog(g, `⚔ ${p.display} ${c.star}★ 攻擊！${hit === 'blocked' ? '被防禦完全擋下' : hit === 'crit' ? '造成重擊' : block > 0 ? '部分被防禦擋下' : '命中'}`, 'atk');
     if (o.hp <= 0) finish(g, pi, 'ko', now);
   } else if (c.type === 'def') {
     p.defStar = Math.max(p.defStar, c.star);
-    pushLog(g, `🛡 ${p.name} 架起 ${c.star}★ 防禦（可抵擋 ${p.def * p.defStar}）`, 'def');
+    pushLog(g, `🛡 ${p.display} 架起 ${c.star}★ 防禦`, 'def');
   } else {
     const s = c.star;
     if (c.skill === 'draw') p.next.handDelta += s >= 4 ? 2 : 1;
@@ -156,7 +159,7 @@ export function answerCard(g, qmap, pi, cardId, chosen, openedAt, now) {
     if (c.skill === 'heal') p.next.heal += p.atk * s;
     if (c.skill === 'power') p.next.atkBuff += s * 0.1;
     const nm = { draw: '增援', jam: '干擾', heal: '治癒', power: '強化' }[c.skill];
-    pushLog(g, `✨ ${p.name} 發動【${nm}】，下回合生效`, 'skl');
+    pushLog(g, `✨ ${p.display} 發動【${nm}】，下回合生效`, 'skl');
   }
   return [ev];
 }
@@ -170,8 +173,8 @@ export function endTurn(g, qmap, pi, reason, now, rng = Math.random) {
   if (g.turn !== pi) throw new GameError('not_your_turn', '還沒輪到你');
   const cur = g.P[pi], opp = g.P[1 - pi];
   const events = [];
-  if (reason === 'timeout') pushLog(g, `⏰ 時間到！${cur.name}${g.attackUsed ? '' : ' 放棄攻擊'}`, 'warn');
-  else if (!g.attackUsed) pushLog(g, `${cur.name} 本回合沒有出攻擊牌`, 'dim');
+  if (reason === 'timeout') pushLog(g, `⏰ 時間到！${cur.display}${g.attackUsed ? '' : ' 放棄攻擊'}`, 'warn');
+  else if (!g.attackUsed) pushLog(g, `${cur.display} 本回合沒有出攻擊牌`, 'dim');
   const items = g.history.filter(h => h.turnNo === g.turnNo).map(h => reviewItem(h, qmap));
   const secs = items.length ? g.S.revealSeconds : 0;
   events.push({ e: 'turnEnd', pi, reason, turnNo: g.turnNo, reveal: items, revealSeconds: secs });
@@ -203,7 +206,7 @@ export function checkTimeout(g, qmap, now, rng) {
 
 export function forfeit(g, pi, reason, now) {
   if (g.over) return;
-  pushLog(g, `🏳 ${g.P[pi].name} ${reason === 'abandon' ? '離線太久' : '離開對戰'}`, 'warn');
+  pushLog(g, `🏳 ${g.P[pi].display} ${reason === 'abandon' ? '離線太久' : '離開對戰'}`, 'warn');
   finish(g, 1 - pi, reason, now);
 }
 
@@ -225,7 +228,7 @@ export function publicCard(c, qmap) {
   return { id: c.id, type: c.type, star: c.star, skill: c.skill || null, q: { text: q.text, options: q.options, subject: q.subject || '' } };
 }
 
-/** 某位玩家看到的畫面狀態（對手手牌只給張數） */
+/** 某位玩家看到的畫面狀態（對手手牌只給張數；血量只給百分比、攻防只給等級） */
 export function viewFor(g, qmap, pi, now) {
   return {
     me: pi, turn: g.turn, turnNo: g.turnNo, attackUsed: g.attackUsed,
@@ -233,10 +236,12 @@ export function viewFor(g, qmap, pi, now) {
     turnSeconds: g.S.turnSeconds, over: g.over, winner: g.winner, endReason: g.endReason,
     log: g.log.slice(-8),
     P: g.P.map((p, i) => ({
-      name: p.name, className: p.className, studentNo: p.studentNo, ai: !!p.ai,
-      hp: p.hp, maxHp: p.maxHp, atk: p.atk, def: p.def, defStar: p.defStar,
-      handCount: p.hand.length, handLimit: p.handLimit, next: p.next, cur: p.cur,
-      answered: p.answered, correct: p.correct, dmgDealt: p.dmgDealt,
+      name: p.display, className: p.className, photo: p.photo || '', ai: !!p.ai,
+      hpPct: p.hp <= 0 ? 0 : Math.max(1, Math.round(p.hp / p.maxHp * 1000) / 10),
+      hpLv: p.hpLv, atkLv: p.atkLv, defLv: p.defLv, defStar: p.defStar,
+      handCount: p.hand.length, handLimit: p.handLimit,
+      next: { handDelta: p.next.handDelta, heal: !!p.next.heal, atkBuff: !!p.next.atkBuff }, cur: { atkBuff: !!p.cur.atkBuff },
+      answered: p.answered, correct: p.correct,
       hand: i === pi ? p.hand.map(c => publicCard(c, qmap)) : undefined,
     })),
   };
@@ -249,7 +254,7 @@ export function exportRecord(g, qmap, meta) {
     createdAt: g.createdAt, endedAt: g.endedAt || null, turns: g.turnNo,
     winner: g.winner >= 0 ? g.P[g.winner].studentNo : null, endReason: g.endReason,
     players: g.P.map((p, i) => ({
-      uid: p.uid, studentNo: p.studentNo, name: p.name, className: p.className, ai: !!p.ai,
+      uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display, className: p.className, ai: !!p.ai,
       result: g.winner < 0 ? 'none' : i === g.winner ? 'win' : 'lose',
       answered: p.answered, correct: p.correct, dmgDealt: p.dmgDealt, hpLeft: p.hp, maxHp: p.maxHp,
     })),
