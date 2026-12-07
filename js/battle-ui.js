@@ -55,7 +55,7 @@ export function levelHTML(kind, lv) {
   return `<span class="lv ${kind}">${t[0]} ${t[1]} <b>Lv.${lv || 1}</b></span>`;
 }
 
-/** 玩家面板。p 需要：name, className, photo, hpPct, hpLv, atkLv, defLv, defStar, cur, next；handCount 為手牌張數 */
+/** 玩家面板（不顯示班級、學號）。p 需要：name, photo, hpPct, hpLv, atkLv, defLv, defStar, cur, next；handCount 為手牌張數 */
 export function panelHTML(p, { active, top, handCount, tag = '', status = '' }) {
   const pct = clamp(Number(p.hpPct) || 0, 0, 100);
   const chips = [];
@@ -69,7 +69,7 @@ export function panelHTML(p, { active, top, handCount, tag = '', status = '' }) 
     <div class="p-row ${active ? 'active' : ''}">
       ${avatarHTML(p.name, p.defStar ? 'shielded' : '', p.photo)}
       <div class="p-info">
-        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${esc(p.className || '')}${tag}</small>${active ? '<span class="your-turn">行動中</span>' : ''}${status}</div>
+        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${tag}</small>${active ? '<span class="your-turn">行動中</span>' : ''}${status}</div>
         <div class="hpbar ${pct < 25 ? 'low' : ''}" title="血量"><div class="hp-fill" style="width:${pct}%"></div></div>
         <div class="p-stats">${levelHTML('hp', p.hpLv)}${levelHTML('atk', p.atkLv)}${levelHTML('def', p.defLv)}<span class="st">🂠 手牌 ${handCount}</span></div>
         <div class="effs">${chips.join('')}</div>

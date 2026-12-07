@@ -5,7 +5,7 @@
 // 血量、攻擊力、防禦力、傷害的實際數字也只在這裡計算，學生的畫面只拿到等級與血量百分比。
 // ─────────────────────────────────────────────────────────────
 
-import { DEFAULT_SETTINGS, statsOf, levelsOf } from './formula.js';
+import { DEFAULT_SETTINGS, statsOf, levelsOf, mergeSettings } from './formula.js';
 export { DEFAULT_SETTINGS, statsOf };
 
 const STAR_W = { 1: 30, 2: 27, 3: 21, 4: 14, 5: 8 };
@@ -28,7 +28,8 @@ function weighted(pairs, rng) {
  * @param {object} o { players:[{uid,studentNo,name,className,grade}], bank:{questions}, settings, now, rng }
  */
 export function createGame({ players, bank, settings, now, rng = Math.random }) {
-  const S = Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(k => [k, Number.isFinite(Number(settings?.[k])) && settings?.[k] !== '' && settings?.[k] != null ? Number(settings[k]) : DEFAULT_SETTINGS[k]]));
+  // 學校設定 + 教室自訂科目（battle.js 已合併好）；數字設定缺的用預設值
+  const S = mergeSettings(settings);
   const qs = bank.questions;
   if (!qs || !qs.length) throw new GameError('no_questions', '題庫沒有題目');
   const g = {
@@ -236,7 +237,7 @@ export function viewFor(g, qmap, pi, now) {
     turnSeconds: g.S.turnSeconds, over: g.over, winner: g.winner, endReason: g.endReason,
     log: g.log.slice(-8),
     P: g.P.map((p, i) => ({
-      name: p.display, className: p.className, photo: p.photo || '', ai: !!p.ai,
+      name: p.display, photo: p.photo || '', ai: !!p.ai,   // 不給班級、學號（個資）
       hpPct: p.hp <= 0 ? 0 : Math.max(1, Math.round(p.hp / p.maxHp * 1000) / 10),
       hpLv: p.hpLv, atkLv: p.atkLv, defLv: p.defLv, defStar: p.defStar,
       handCount: p.hand.length, handLimit: p.handLimit,

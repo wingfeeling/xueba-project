@@ -74,9 +74,34 @@ r = await call('POST', 'grades', { records: [{ ...recs[0], math: 80 }] }, REG);
 ok(r.saved === 1 && r.created.length === 0, '再次匯入同學號只更新成績，不重建帳號');
 r = await call('GET', 'grades?className=' + encodeURIComponent('一年一班'), null, REG);
 const g1 = r.students?.find(x => x.studentNo === '11202');
-ok(g1 && g1.atkLv === 1 && g1.defLv === 10 && g1.hpLv === 10 && g1.atk === 7, '註冊組看得到等級與內部數值（攻 7 → Lv.1、數學 100 → Lv.10）');
+ok(g1 && g1.atkLv === 1 && g1.defLv === 10 && g1.hpLv === 4 && g1.atk === 7 && g1.def === 50 && g1.hp === 380, '註冊組看得到等級與內部數值（攻 = 國英平均 7、防 = 數學 100 × 0.5、血 = 三科平均 38 × 10）');
 r = await call('GET', 'accounts/codes?className=' + encodeURIComponent('一年一班'), null, REG);
 ok(r.list?.length === 2 && r.list.find(x => x.studentNo === '11202').code === codes['11202'], '可以重新下載初始密碼');
+
+console.log('── 各科分數：只取數字、空白代表沒有分數、每班科目不同');
+r = await call('POST', 'grades', { records: [
+  { studentNo: '11204', name: '黃柏翰', className: '一年二班', scores: { 國文: '58*', 英文: '', 數學: '＊45', 專業科目: '90', 實習: '缺考' } },
+  { studentNo: '11205', name: '空白生', className: '一年二班', scores: { 國文: '', 英文: '*' } },
+] }, REG);
+ok(r.saved === 1 && r.errors.length === 1 && /沒有任何科目分數/.test(r.errors[0]), '全部空白的學生不匯入，其他照常');
+r = await call('GET', 'grades?no=11204', null, REG);
+let g4 = r.students?.[0];
+ok(g4 && JSON.stringify(g4.scores) === JSON.stringify({ 國文: 58, 數學: 45, 專業科目: 90 }), '58* → 58、＊45 → 45，空白和「缺考」沒有分數');
+ok(g4 && g4.atk === 58 && g4.def === 23 && g4.hp === 643, '攻擊只用有分數的國文、防禦 45 × 0.5、血量 = 三科平均 64.3 × 10');
+r = await call('GET', 'me', null, REG);
+ok(['國文', '英文', '數學', '專業科目'].every(k => r.settings.subjects.includes(k)) && !r.settings.subjects.includes('實習'), '學校的科目清單記下匯入過的科目（整欄沒分數的不算）');
+r = await call('PUT', 'settings', { ...r.settings, atkSubjects: ['國文', '英文', '數學'], defSubjects: ['專業科目'], hpSubjects: ['國文', '數學'] }, REG);
+ok(r.settings?.atkSubjects?.length === 3 && r.formulas.rules.some(x => x.includes('國文、英文、數學 的平均')), '註冊組改數值科目');
+r = await call('GET', 'grades?no=11204', null, REG); g4 = r.students?.[0];
+ok(g4 && g4.atk === 52 && g4.def === 45 && g4.hp === 515 && g4.defLv === 10, '改科目後：攻 (58+45)÷2、防 90 × 0.5、血 (58+45)÷2 × 10');
+r = await call('GET', 'grades?no=11202', null, REG);
+ok(r.students?.[0]?.fallback.includes('防禦') && r.students[0].def === 19, '指定的科目沒分數時改用全部科目，並在表格標示');
+r = await call('PUT', 'settings', { ...(await call('GET', 'settings/defaults', null, REG)).settings }, REG);
+ok(r.settings?.atkSubjects?.join() === '國文,英文' && r.settings.hpSubjects.length === 0, '恢復預設（國英／數學／全部科目）');
+r = await call('PUT', 'settings', { ...r.settings, atkSubjects: [] }, REG);
+ok(r.status === 400, '攻擊科目不能全部不勾');
+r = await call('PUT', 'settings', { ...r.settings, atkSubjects: ['國文'] }, T);
+ok(r.status === 403, '老師不能改全校設定');
 
 console.log('── 學生');
 r = await login('abc', '11201', codes['11201']);
@@ -115,8 +140,19 @@ r = await call('POST', 'banks', { name: '機車', subject: '機修', questions: 
 const b2 = r.bank?.id; ok(b2, '老師匯入題庫二');
 r = await call('POST', 'rooms', { name: '修護擂台', bankIds: [b1, b2] }, T);
 const code = r.room?.code; ok(code && r.room.bankIds.length === 2, '建立教室時選兩個題庫');
+r = await call('POST', 'rooms', { name: '專業擂台', bankIds: [b1], formula: { atkSubjects: ['專業科目'], defSubjects: ['數學'], hpSubjects: ['國文', '英文', '數學'] } }, T);
+const code2 = r.room?.code; ok(code2 && r.room.custom, '老師建教室時自訂數值科目');
+r = await call('GET', 'rooms/' + code2, null, T);
+ok(r.room?.formula?.atkSubjects[0] === '專業科目' && r.room.formulaRules.some(x => x.includes('專業科目 的平均')), '老師看得到這個教室的公式');
+r = await call('PUT', `rooms/${code2}/formula`, { formula: null }, T);
+ok(r.ok && r.formula === null, '老師把教室改回學校設定');
+r = await call('PUT', `rooms/${code2}/formula`, { formula: { atkSubjects: ['國文'], defSubjects: ['數學'], hpSubjects: [] } }, T);
+ok(r.ok && r.formula.atkSubjects[0] === '國文', '老師再改成自訂');
+r = await call('PUT', `rooms/${code2}/formula`, { formula: { atkSubjects: ['國文'], defSubjects: [] } }, T);
+ok(r.status === 400, '防禦科目不能全部不勾');
 r = await call('GET', 'rooms/' + code, null, S1);
 ok(r.room?.bank.count === 5 && r.room.bank.stars.join() === '1,1,1,1,1', '學生看到合併後的題目數與星級分布');
+ok(r.room && r.room.formula === undefined && r.room.formulaRules === undefined, '學生拿不到教室的公式');
 r = await call('GET', 'rooms/' + code, null, X2);
 ok(r.status === 404, '別校找不到這個教室');
 r = await call('GET', 'rooms?q=' + encodeURIComponent('修護'), null, S2);
@@ -134,6 +170,14 @@ const P = state.view.P;
 ok(P[0].name === '冠軍宇宙' && P[1].name === '電腦對手', '對戰畫面顯示暱稱');
 ok(P[0].hp === undefined && P[0].atk === undefined && P[0].def === undefined && P[0].hpPct === 100 && P[0].atkLv === 10, '對戰畫面沒有血量、攻擊、防禦數字，只有等級與百分比');
 ok(P[0].hand.length >= 3 && P[0].hand.every(c => c.q && c.q.answer === undefined), '手牌沒有答案');
+ok(P.every(p => p.className === undefined && p.studentNo === undefined), '對戰畫面沒有班級、學號');
+r = await call('POST', 'battle/ai', { roomCode: code2 }, S1);
+const st2 = await new Promise((res, rej) => {
+  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws/battle/${r.battleId}?token=${encodeURIComponent(S1)}`, { headers: { origin: BASE } });
+  ws.on('message', m => { const x = JSON.parse(m); if (x.t === 'state') { ws.close(); res(x); } });
+  ws.on('error', rej); setTimeout(() => rej(new Error('timeout')), 8000);
+});
+ok(st2.view.P[0].atkLv === 10 && st2.view.P[0].defLv === 9 && st2.view.P[0].hpLv === 9 && st2.room.formula === undefined, '自訂科目的教室：攻擊只看國文（95 → Lv.10），學生拿不到公式');
 
 console.log('── 帳號管理');
 r = await call('GET', 'accounts?role=student&className=' + encodeURIComponent('一年一班'), null, REG);

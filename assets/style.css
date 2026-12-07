@@ -521,3 +521,19 @@ body[data-view="battle"] #topbar { display: none; }
 .ai-play .card, .miss-card .card { --cw: 112px; }
 @media (max-width: 860px) { .player-hero .ph-info { width: 100%; } }
 @media (max-width: 600px) { .ai-play .card, .miss-card .card { --cw: 92px; } .ai-think { font-size: .85rem; } }
+
+/* ── 數值科目勾選 ── */
+.subj-group { margin: .3em 0 .9em; }
+.subj-pick { display: flex; flex-wrap: wrap; gap: .4em; }
+.chip-check { position: relative; display: inline-flex; cursor: pointer; margin: 0; }
+.chip-check input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.chip-check span { display: inline-block; padding: .38em .85em; border-radius: 99px; border: 1px solid var(--line2); background: #fff; font-weight: 700; font-size: .9rem; color: var(--dim); transition: background .15s, color .15s, border-color .15s; }
+.chip-check input:checked + span { background: #fff3d6; border-color: var(--brand); color: #8a4b00; }
+.chip-check input:checked + span::before { content: "✓ "; }
+.chip-check input:focus-visible + span { box-shadow: 0 0 0 3px rgba(255, 183, 3, .35); }
+.add-subj { margin: .2em 0 .4em; }
+.add-subj input { width: auto; flex: 1 1 180px; }
+.room-formula { margin: .6em 0 .9em; padding: .6em .8em; border: 1px dashed var(--line2); border-radius: 12px; background: var(--panel2); }
+.room-formula summary { cursor: pointer; font-weight: 700; }
+.warn-t { color: #b26a00; font-weight: 700; }
+.dim { color: var(--dim); }

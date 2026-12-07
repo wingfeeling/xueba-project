@@ -12,7 +12,7 @@ import { verifyGoogleToken } from './auth.js';
 import { Store, ConflictError } from './db.js';
 import { currentUser, createSession, dropSession, forgetSessions, meOf, maskName } from './session.js';
 import { hashPassword, checkPassword, codeMaker, passwordProblem, safeEqual } from './crypto.js';
-import { DEFAULT_SETTINGS, statsOf, levelsOf, avgOf, formulaText } from './formula.js';
+import { DEFAULT_SETTINGS, NUM_SETTINGS, DEFAULT_SUBJECTS, statsOf, levelsOf, averagesOf, scoresOf, formulaText, mergeSettings, cleanSubjectList, normSubject } from './formula.js';
 
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = msg => { throw new HttpError(400, msg); };
@@ -170,10 +170,19 @@ const classKey = (school, cls) => `${school}|${cls || ''}`;
 
 async function settingsOf(store, schoolId) {
   const s = await store.get(`settings/${schoolId}`) || {};
-  return { ...DEFAULT_SETTINGS, ...s, classes: s.classes || [] };
+  return { ...mergeSettings(s), classes: s.classes || [], subjects: s.subjects || [] };
+}
+/** 教室自訂的數值科目（老師設定）；沒有自訂時回傳 null，用學校的設定 */
+function cleanRoomFormula(f) {
+  if (!f || typeof f !== 'object') return null;
+  const out = {};
+  for (const k of Object.keys(DEFAULT_SUBJECTS)) out[k] = cleanSubjectList(f[k]);
+  if (!out.atkSubjects.length) bad('請至少勾選一個攻擊力科目');
+  if (!out.defSubjects.length) bad('請至少勾選一個防禦力科目');
+  return out;
 }
 /** 學生只拿得到和規則有關的設定，看不到數值公式 */
-const publicSettings = s => ({ turnSeconds: s.turnSeconds, revealSeconds: s.revealSeconds, handSize: s.handSize, classes: [] });
+const publicSettings = s => ({ turnSeconds: s.turnSeconds, revealSeconds: s.revealSeconds, handSize: s.handSize, classes: [], subjects: [] });
 
 function cleanNickname(v) {
   const s = str(v, 40).replace(/[<>"'`\\\u0000-\u001f\u200b-\u200f\u202a-\u202e]/g, '').replace(/\s+/g, ' ').trim();
@@ -207,7 +216,7 @@ async function createStaffAccount(store, env, { schoolId, role, username, name, 
 
 // ── 需要登入的功能 ─────────────────────────────────────────────
 async function route(method, [a, b, c, d], q, body, me, env, store, token) {
-  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults']);
+  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula']);
   const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
   const sid = me.schoolId;
   switch (M) {
@@ -402,7 +411,12 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
       const banks = await store.getMany('banks', ids);
       const list = ids.map(id => sameSchool(me, banks.get(id)) ? bankOut({ id, ...banks.get(id) }) : null).filter(Boolean);
       const stars = [0, 0, 0, 0, 0]; list.forEach(x => x.stars.forEach((n, i) => { stars[i] += n; }));
-      return { room: { ...roomOut({ id: code, ...room }), banks: list, bank: { name: list.map(x => x.name).join('、'), count: list.reduce((s, x) => s + x.count, 0), stars } } };
+      const out = { ...roomOut({ id: code, ...room }), banks: list, bank: { name: list.map(x => x.name).join('、'), count: list.reduce((s, x) => s + x.count, 0), stars } };
+      if (me.role === 'teacher' || me.role === 'admin') {   // 公式只給老師、註冊組
+        out.formula = room.formula || null;
+        out.formulaRules = formulaText(mergeSettings(await store.get(`settings/${sid}`) || {}, room.formula)).rules;
+      }
+      return { room: out };
     }
     case 'POST rooms/:/enter': {
       const code = str(b, 6);
@@ -421,11 +435,21 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
       if (list.some(x => !x)) bad('找不到選擇的題庫');
       for (let i = 0; i < 8; i++) {
         const code = String(100000 + Math.floor(Math.random() * 900000));
-        const room = { schoolId: sid, code, name, bankIds: ids, bankNames: list.map(x => x.name), ownerId: me.uid, ownerName: me.name, createdAt: Date.now() };
+        const room = { schoolId: sid, code, name, bankIds: ids, bankNames: list.map(x => x.name), ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), formula: cleanRoomFormula(body.formula) };
         try { await store.set(`rooms/${code}`, room, { mustNotExist: true }); return { room: roomOut({ id: code, ...room }) }; }
         catch (e) { if (!(e instanceof ConflictError)) throw e; }
       }
       throw new Error('產生教室編號失敗，請再試一次');
+    }
+    case 'PUT rooms/:/formula': {   // 老師改自己教室的數值科目（formula = null 表示改回學校設定）
+      staffOnly(me);
+      const code = str(b, 6);
+      const room = await store.get(`rooms/${code}`);
+      if (!sameSchool(me, room)) notFound('找不到這個教室');
+      if (!canEdit(me, room)) deny('只能修改自己建立的教室');
+      const formula = cleanRoomFormula(body.formula);
+      await store.set(`rooms/${code}`, { formula }, { merge: true });
+      return { ok: true, formula };
     }
     case 'DELETE rooms/:': {
       staffOnly(me);
@@ -492,12 +516,16 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
     case 'PUT settings': {
       adminOnly(me);
       const s = {};
-      for (const k of Object.keys(DEFAULT_SETTINGS)) {
+      for (const k of Object.keys(NUM_SETTINGS)) {
         if (!isNum(body[k])) bad('設定值需為數字：' + k);
         s[k] = Number(body[k]);
       }
+      for (const k of Object.keys(DEFAULT_SUBJECTS)) s[k] = cleanSubjectList(body[k] ?? DEFAULT_SUBJECTS[k]);
+      if (!s.atkSubjects.length) bad('請至少勾選一個攻擊力科目');
+      if (!s.defSubjects.length) bad('請至少勾選一個防禦力科目');
+      if (!(s.hpMul > 0 && s.hpMul <= 1000) || !(s.defMul >= 0 && s.defMul <= 100)) bad('倍數超出範圍');
+      if (body.subjects !== undefined) s.subjects = cleanSubjectList(body.subjects);
       if (!(s.handMin <= s.handSize && s.handSize <= s.handMax)) bad('需符合：最少 ≤ 預設 ≤ 最多');
-      if (s.subjectCount < 1) bad('科目數至少 1');
       if (s.turnSeconds < 10 || s.turnSeconds > 300) bad('每回合時間需在 10～300 秒');
       await store.set(`settings/${sid}`, s, { merge: true });
       const ns = await settingsOf(store, sid);
@@ -581,13 +609,11 @@ async function importGrades(body, me, env, store) {
   for (const r of list) {
     const rec = {
       schoolId: sid, studentNo: str(r.studentNo, 20), name: str(r.name, 30), className: str(r.className, 30),
-      chinese: Number(r.chinese), english: Number(r.english), math: Number(r.math),
-      total: isNum(r.total) ? Number(r.total) : null, avg: isNum(r.avg) ? Number(r.avg) : null,
-      exam: str(r.exam, 30), updatedAt: ts,
+      scores: cleanScores(r), exam: str(r.exam, 30), updatedAt: ts,
     };
     const email = str(r.email, 100).toLowerCase();
     if (!/^[A-Za-z0-9_-]{1,20}$/.test(rec.studentNo) || !rec.name) { errors.push(`學號「${rec.studentNo}」：學號或姓名不正確`); continue; }
-    if ([rec.chinese, rec.english, rec.math].some(x => !Number.isFinite(x))) { errors.push(`學號 ${rec.studentNo}：成績不是數字`); continue; }
+    if (!Object.keys(rec.scores).length) { errors.push(`學號 ${rec.studentNo}：沒有任何科目分數`); continue; }
     if (email && !EMAIL.test(email)) { errors.push(`學號 ${rec.studentNo}：信箱格式不正確`); continue; }
     const username = rec.studentNo.toLowerCase();
     if (seen.has(username)) { errors.push(`學號 ${rec.studentNo}：檔案裡重複出現`); continue; }
@@ -600,7 +626,7 @@ async function importGrades(body, me, env, store) {
     store.getMany('emails', recs.filter(x => x.email).map(x => x.email)),
   ]);
   const existing = await store.getMany('accounts', [...logins.values()].map(x => x.accountId));
-  const ops = [], created = [], classes = new Set(), usedEmails = new Set();
+  const ops = [], created = [], classes = new Set(), subjects = new Set(), usedEmails = new Set();
   let saved = 0;
   for (const { rec, email, username } of recs) {
     const login = logins.get(`${sid}|${username}`);
@@ -626,16 +652,38 @@ async function importGrades(body, me, env, store) {
       created.push({ username, name: rec.name, studentNo: rec.studentNo, className: rec.className, code: await code(accountId, 0) });
     }
     if (rec.className) classes.add(rec.className);
+    Object.keys(rec.scores).forEach(k => subjects.add(k));
     saved++;
   }
   if (ops.length) {
     const s = await store.get(`settings/${sid}`) || {};
     const all = [...new Set([...(s.classes || []), ...classes])].sort((x, y) => x.localeCompare(y, 'zh-Hant'));
-    ops.push({ path: `settings/${sid}`, data: { classes: all }, merge: true });
+    // 記下學校出現過的科目，數值設定頁可以直接勾選
+    const subj = cleanSubjectList([...(s.subjects || []), ...subjects]);
+    ops.push({ path: `settings/${sid}`, data: { classes: all, subjects: subj }, merge: true });
     await store.batch(ops);
     forgetSessions();
   }
   return { saved, created, errors };
+}
+
+/** 各科分數：{ 科目: 分數 }。分數只取數字的部分（58* → 58），沒有數字的格子代表沒有分數 */
+const scoreNum = v => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  const m = /\d+(?:\.\d+)?/.exec(String(v ?? '').replace(/[０-９．]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0)));
+  return m ? Number(m[0]) : null;
+};
+function cleanScores(r) {
+  const src = r.scores && typeof r.scores === 'object' ? Object.entries(r.scores)
+    : [['國文', r.chinese], ['英文', r.english], ['數學', r.math]];   // 舊格式
+  const out = {};
+  for (const [k, v] of src.slice(0, 40)) {
+    const name = cleanSubjectList([k])[0], n = scoreNum(v);
+    if (!name || n === null || n > 1000) continue;
+    if (Object.keys(out).length >= 30) break;
+    out[name] = n;
+  }
+  return out;
 }
 
 function cleanQuestions(arr) {
@@ -653,13 +701,19 @@ function countOf(questions) {
 const bankIdsOf = r => (Array.isArray(r.bankIds) && r.bankIds.length ? r.bankIds : r.bankId ? [r.bankId] : []);
 const roomOut = r => ({
   id: r.id, code: r.code || r.id, name: r.name, bankIds: bankIdsOf(r), bankName: (r.bankNames || [r.bankName || '']).filter(Boolean).join('、'),
-  ownerId: r.ownerId, ownerName: r.ownerName || '', createdAt: r.createdAt || 0,
+  ownerId: r.ownerId, ownerName: r.ownerName || '', createdAt: r.createdAt || 0, custom: !!r.formula,
 });
 export const roomForBattle = (code, r) => ({ id: code, code, name: r.name, schoolId: r.schoolId, bankIds: bankIdsOf(r) });
 export const playerOf = me => ({ uid: me.uid, studentNo: me.studentNo, name: me.name, display: me.display, photo: me.photo || '', className: me.className, schoolId: me.schoolId });
 const bankOut = b => ({ id: b.id, name: b.name, subject: b.subject || '', ownerId: b.ownerId, ownerName: b.ownerName || '', count: b.count || 0, stars: b.stars || [0, 0, 0, 0, 0], createdAt: b.createdAt || 0 });
 /** 老師、註冊組看到的成績：原始分數＋等級＋內部數值 */
 function gradeOut(g, s) {
-  const st = statsOf(g, s), lv = levelsOf(g, s);
-  return { studentNo: g.studentNo, name: g.name, className: g.className || '', chinese: g.chinese, english: g.english, math: g.math, total: g.total, avg: g.avg, avgUsed: Math.round(avgOf(g, s) * 10) / 10, exam: g.exam || '', ...st, ...lv };
+  const st = statsOf(g, s), lv = levelsOf(g, s), a = averagesOf(g, s);
+  const r1 = x => Math.round(x * 10) / 10;
+  return {
+    studentNo: g.studentNo, name: g.name, className: g.className || '', exam: g.exam || '', scores: scoresOf(g),
+    atkAvg: r1(a.atk.avg), defAvg: r1(a.def.avg), hpAvg: r1(a.hp.avg),
+    fallback: [a.atk.fallback && '攻擊', a.def.fallback && '防禦', a.hp.fallback && '血量'].filter(Boolean),
+    ...st, ...lv,
+  };
 }

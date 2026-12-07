@@ -61,7 +61,9 @@ export async function getRoom(code, schoolId) {
 }
 export const enterRoom = room => api('POST', `rooms/${room.code}/enter`, { roomName: room.name }).catch(() => { });
 export async function staffRooms(user) { return (await api('GET', 'rooms' + (user.role === 'admin' ? '?all=1' : ''))).rooms; }
-export async function createRoom({ name, bankIds }) { return (await api('POST', 'rooms', { name, bankIds })).room; }
+export async function createRoom({ name, bankIds, formula = null }) { return (await api('POST', 'rooms', { name, bankIds, formula })).room; }
+/** 老師改教室的數值科目；formula = null 表示改回學校設定 */
+export const setRoomFormula = (code, formula) => api('PUT', `rooms/${enc(code)}/formula`, { formula });
 export const deleteRoom = room => api('DELETE', 'rooms/' + room.code);
 
 // ── 題庫 ──

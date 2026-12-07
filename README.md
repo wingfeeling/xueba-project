@@ -27,16 +27,18 @@
 ## 遊戲規則
 | 項目 | 規則（學生看到的） | 內部計算（只有伺服器） |
 |---|---|---|
-| 血量 | 血條＋血量等級 | 段考平均 × 10 |
-| 攻擊 | 攻擊等級 | (國文 + 英文) ÷ 2 |
-| 防禦 | 防禦等級 | 數學 × 0.5 |
+| 血量 | 血條＋血量等級 | 血量科目的平均 × 10（預設：所有有分數的科目） |
+| 攻擊 | 攻擊等級 | 攻擊科目的平均（預設：國文、英文） |
+| 防禦 | 防禦等級 | 防禦科目的平均 × 0.5（預設：數學） |
+
+科目由註冊組在「數值設定」勾選（全校預設），老師可以在自己的教室另外指定。平均只算有分數的科目；國語文＝國文、英語文＝英文。
 | 卡牌 | 攻擊／防禦／技能，1～5 星，星級＝題目難度 | |
 | 出牌 | 點卡 → 四選一 → 答對才發動；每回合限 1 張攻擊牌 | 傷害 = 攻擊力×攻擊星級 − 對方防禦力×對方防禦星級 |
 | 技能 | 下一回合生效：增援、干擾、治癒、強化 | 治癒 = 攻擊力×星級；強化 = 攻擊力 +星級×10% |
 | 時間 | 每回合 60 秒，回合結束公布答案 5 秒 | 註冊組可調 |
 
 ## 匯入格式
-- 成績：`學號,姓名,班級,國文,英文,數學,段考總成績,平均,考試名稱,信箱`（見 `samples/grades_sample.csv`；總成績、平均、信箱可省略）
+- 成績：必要欄位只有 `學號,姓名`；`班級、考試名稱、信箱` 選填，其他欄位都當成科目（總分、平均、名次、座號、備註等自動略過），每班科目可以不同。分數只取數字部分（`58*` → 58），空白代表沒有分數。見 `samples/grades_sample.csv`
 - 題庫：`題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析`（見 `samples/questions_sample.csv`）
 
 ## 資料夾
@@ -59,10 +61,10 @@ accounts/{帳號ID}                  schoolId, role(super|admin|teacher|student)
 logins/{學校代碼|帳號}             accountId（同校帳號不重複）
 emails/{信箱}                      accountId（Gmail 登入）
 sessions/{憑證雜湊}                accountId, ver, exp, via
-settings/{學校代碼}                hpMul, subjectCount, defMul, handSize, handMin, handMax, turnSeconds, revealSeconds, classes[]
-grades/{學校代碼|學號}             國英數、總分、平均、考試名稱
+settings/{學校代碼}                hpMul, defMul, atkSubjects[], defSubjects[], hpSubjects[], subjects[], handSize, handMin, handMax, turnSeconds, revealSeconds, classes[]
+grades/{學校代碼|學號}             scores{科目: 分數}、考試名稱（舊資料是國英數三欄，仍可讀）
 banks/{id}、bankSecrets/{id}       題庫摘要／題目（含答案）
-rooms/{6 位數編號}                 schoolId, name, bankIds[], bankNames[], ownerId
+rooms/{6 位數編號}                 schoolId, name, bankIds[], bankNames[], ownerId, formula（老師自訂科目，可省略）
 battles/{id}、studentStats/{學校代碼|學號}、logs/{id}
 ```
 

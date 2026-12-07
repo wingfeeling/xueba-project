@@ -9,6 +9,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as E from './engine.js';
 import { Store } from './db.js';
+import { mergeSettings } from './formula.js';
 
 const SAFETY_ALARM_MS = 30 * 60_000;   // 每 30 分鐘檢查一次是否有人離線不回來
 const CLEANUP_MS = 10 * 60_000;        // 結束 10 分鐘後清掉房間資料
@@ -39,8 +40,9 @@ export class BattleRoom extends DurableObject {
     if (await this.load()) throw new Error('房間已存在');
     const store = new Store(this.env);
     const ids = room.bankIds || [];
-    const [settings, banks, ...grades] = await Promise.all([
+    const [settings, roomDoc, banks, ...grades] = await Promise.all([
       store.get(`settings/${room.schoolId}`),
+      store.get(`rooms/${room.code}`),   // 讀最新的教室自訂科目（不放進送給學生的房間資料）
       store.getMany('bankSecrets', ids),
       ...players.map(p => store.get(`grades/${room.schoolId}|${p.studentNo}`)),
     ]);
@@ -60,7 +62,7 @@ export class BattleRoom extends DurableObject {
     this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className, ai: !!p.ai })) };
     this.g = E.createGame({
       players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i] })),
-      bank: { questions }, settings: settings || {}, now,
+      bank: { questions }, settings: mergeSettings(settings || {}, roomDoc && roomDoc.schoolId === room.schoolId ? roomDoc.formula : null), now,   // 學校設定 + 教室自訂科目
     });
     this.g.aiIndex = ai ? 1 : -1;
     // 開局給雙方 15 秒連線的時間

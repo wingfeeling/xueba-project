@@ -16,8 +16,9 @@ export function esc(s) {
 // ── CSV ────────────────────────────────────────────────────
 export function parseCSV(text) {
   text = String(text || '').replace(/^﻿/, '');
-  const firstLine = text.split(/\r?\n/)[0] || '';
-  const delim = firstLine.includes('\t') ? '\t' : ',';
+  // 從 Excel 複製貼上是用 Tab 分隔；看前 10 行判斷（第一行可能是沒有分隔的表頭文字）
+  const head = text.split(/\r?\n/).slice(0, 10);
+  const delim = head.some(l => l.includes('\t')) ? '\t' : ',';
   const rows = []; let row = [], f = '', q = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -55,39 +56,51 @@ const GRADE_ALIASES = {
   studentNo: ['學號', 'studentno', 'id'],
   name: ['姓名', 'name'],
   className: ['班級', 'class', 'classname'],
-  chinese: ['國文', '國語文', 'chinese'],
-  english: ['英文', '英語', 'english'],
-  math: ['數學', 'math'],
-  total: ['段考總成績', '總成績', '總分', 'total'],
-  avg: ['平均', '段考平均', '平均成績', '平均分數', '總平均', 'avg', 'average'],
-  email: ['信箱', '電子郵件', 'email', 'e-mail', '學校信箱'],
+  email: ['信箱', '電子郵件', 'email', 'e-mail', '學校信箱', 'gmail'],
   exam: ['考試', '考試名稱', '段考', 'exam'],
 };
+/** 不是科目的欄位：總分、平均、名次之類（不會被當成科目） */
+const NOT_SUBJECT = /^(座號|號碼|序號|編號|性別|身分證.*|生日|出生.*|總分|總成績|段考總成績|總計|合計|平均|.*平均.*|名次|.*排名|.*排|等第|.*等級|備註|說明|學分.*|班導.*|導師|total|sum|avg|average|rank|no|seat|note|remark)$/i;
 
-/** 解析成績 CSV（不存檔），回傳 { records, errors } */
+/** 分數只取數字的部分：「58*」→ 58、「＊45」→ 45；沒有數字（空白、缺考）代表沒有分數 */
+export function scoreOf(v) {
+  const t = String(v ?? '').replace(/[０-９．]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const m = /\d+(?:\.\d+)?/.exec(t);
+  return m ? Number(m[0]) : null;
+}
+
+/**
+ * 解析成績（CSV 檔或從 Excel 複製貼上，不存檔），回傳 { records, subjects, errors }
+ * 學號、姓名、班級、信箱、考試名稱以外的欄位都當成科目（總分、平均、名次除外），
+ * 不同班的科目可以不一樣；空白的格子代表那科沒有分數。
+ */
 export function parseGrades(text) {
   const rows = parseCSV(text);
-  if (rows.length < 2) return { records: [], errors: ['檔案沒有資料列'] };
-  const ix = mapHeaders(rows[0], GRADE_ALIASES);
-  const need = ['studentNo', 'name', 'chinese', 'english', 'math'];
-  const miss = need.filter(k => ix[k] === undefined);
-  if (miss.length) return { records: [], errors: ['缺少欄位：' + miss.map(k => ({ studentNo: '學號', name: '姓名', chinese: '國文', english: '英文', math: '數學' }[k])).join('、')] };
+  // 找標題列：前 10 列裡第一個同時有「學號」和「姓名」的（Excel 上方可能有表頭文字）
+  let h = -1, ix = {};
+  for (let i = 0; i < Math.min(rows.length, 10) && h < 0; i++) {
+    const m = mapHeaders(rows[i], GRADE_ALIASES);
+    if (m.studentNo !== undefined && m.name !== undefined) { h = i; ix = m; }
+  }
+  if (h < 0) return { records: [], subjects: [], errors: ['找不到標題列：需要有「學號」和「姓名」這兩欄'] };
+  const header = rows[h].map(x => String(x ?? '').trim());
+  const meta = new Set(Object.values(ix));
+  let subjCols = header.map((name, i) => ({ name, i })).filter(c => c.name && !meta.has(c.i) && !NOT_SUBJECT.test(c.name.replace(/[\s()（）]/g, '')));
+  const body = rows.slice(h + 1);
+  // 整欄都沒有數字的（例如文字備註欄）不算科目
+  subjCols = subjCols.filter(c => body.some(r => scoreOf(r[c.i]) !== null));
+  if (!subjCols.length) return { records: [], subjects: [], errors: ['找不到任何科目的分數'] };
   const records = [], errors = [];
-  rows.slice(1).forEach((r, n) => {
+  body.forEach(r => {
     const get = k => ix[k] === undefined ? '' : String(r[ix[k]] ?? '').trim();
-    const rec = {
-      studentNo: get('studentNo'), name: get('name'), className: get('className'),
-      chinese: Number(get('chinese')), english: Number(get('english')), math: Number(get('math')),
-      total: get('total') === '' ? null : Number(get('total')), avg: get('avg') === '' ? null : Number(get('avg')),
-      exam: get('exam'), email: get('email').toLowerCase(), updatedAt: Date.now(),
-    };
-    if (!rec.studentNo || !rec.name) { errors.push(`第 ${n + 2} 列：學號或姓名空白`); return; }
-    if ([rec.chinese, rec.english, rec.math].some(isNaN)) { errors.push(`第 ${n + 2} 列：成績不是數字`); return; }
-    if (rec.total !== null && isNaN(rec.total)) { errors.push(`第 ${n + 2} 列：總成績不是數字`); return; }
-    if (rec.avg !== null && isNaN(rec.avg)) { errors.push(`第 ${n + 2} 列：平均不是數字`); return; }
+    const rec = { studentNo: get('studentNo').replace(/\s/g, ''), name: get('name'), className: get('className'), exam: get('exam'), email: get('email').toLowerCase(), scores: {} };
+    if (!rec.studentNo && !rec.name) return;   // 空白列
+    if (!rec.studentNo || !rec.name) { errors.push(`${rec.studentNo ? '學號 ' + rec.studentNo : rec.name}：學號或姓名空白`); return; }
+    for (const c of subjCols) { const v = scoreOf(r[c.i]); if (v !== null) rec.scores[c.name] = v; }
+    if (!Object.keys(rec.scores).length) { errors.push(`學號 ${rec.studentNo}（${rec.name}）：沒有任何科目分數`); return; }
     records.push(rec);
   });
-  return { records, errors };
+  return { records, subjects: subjCols.map(c => c.name), errors };
 }
 
 const Q_ALIASES = {

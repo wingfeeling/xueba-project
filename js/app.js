@@ -43,8 +43,14 @@ function modal(title, html, { wide = false } = {}) {
   return { el: root.querySelector('.m-body'), close };
 }
 
+/** 讀文字檔：先當 UTF-8 讀，讀不通（Excel 存的 Big5 CSV）再改用 Big5 */
 const readFile = file => new Promise((res, rej) => {
-  const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsText(file, 'utf-8');
+  const r = new FileReader();
+  r.onload = () => {
+    try { res(new TextDecoder('utf-8', { fatal: true }).decode(r.result)); }
+    catch { try { res(new TextDecoder('big5').decode(r.result)); } catch (e) { rej(e); } }
+  };
+  r.onerror = rej; r.readAsArrayBuffer(file);
 });
 
 const fmtTime = ts => { if (!ts) return '—'; const d = new Date(ts); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
@@ -308,7 +314,7 @@ function viewProfile() {
       <div class="panel profile-head">
         ${avatarHTML(u.display, 'xl', u.photo)}
         <div><div class="ph-name">${esc(u.display)}</div>
-          <div class="note">${ROLE[u.role]}${u.schoolName ? '・' + esc(u.schoolName) : ''}・帳號 <code>${esc(u.username)}</code>${stu ? `・${esc(u.className)}` : ''}</div>
+          <div class="note">${ROLE[u.role]}${u.schoolName ? '・' + esc(u.schoolName) : ''}${stu ? '' : `・帳號 <code>${esc(u.username)}</code>`}</div>
           ${stu ? `<div class="note">姓名：${esc(u.name)}（同學看到的是「${esc(u.display)}」）</div>` : ''}
         </div>
       </div>
@@ -362,7 +368,7 @@ function viewStudentHome() {
       <div class="player-hero panel">
         ${avatarHTML(u.display, 'xl', u.photo)}
         <div class="ph-info">
-          <div class="ph-name">${esc(u.display)} <small>${esc(u.className)}</small></div>
+          <div class="ph-name">${esc(u.display)}</div>
           <div class="ph-exam">${lv ? `依據：${esc(lv.exam || '最近一次段考')}` : '⚠ 還沒有你的段考成績，請洽註冊組'}　<a href="#/profile">✏ 設定暱稱</a></div>
           ${lv ? `<div class="statgrid">${levelCard('hp', lv.hpLv)}${levelCard('atk', lv.atkLv)}${levelCard('def', lv.defLv)}</div>` : ''}
         </div>
@@ -422,7 +428,7 @@ function bindRoomFinder(u) {
 
 // ── 教室 ──────────────────────────────────────────────────
 /** 規則說明：學生只看玩法；老師、註冊組另外看得到數值公式 */
-function rulesHTML(s, staff) {
+function rulesHTML(s, staff, room) {
   return `<div class="rules">
     <h3>規則速覽</h3>
     <ul>
@@ -434,8 +440,8 @@ function rulesHTML(s, staff) {
       <li>技能牌在下一回合生效。</li>
       <li>每回合結束會公布本回合的答案 ${s.revealSeconds ?? 5} 秒；對戰結束後可以回顧整場題目。</li>
     </ul>
-    ${staff && R.formulas() ? `<h3 class="staff-only">🔒 數值公式（只有老師、註冊組看得到）</h3>
-    <ul class="staff-only">${R.formulas().rules.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+    ${staff && (room?.formulaRules || R.formulas()) ? `<h3 class="staff-only">🔒 數值公式（只有老師、註冊組看得到）${room?.formula ? '・這個教室自訂科目' : ''}</h3>
+    <ul class="staff-only">${(room?.formulaRules || R.formulas().rules).map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
   </div>`;
 }
 
@@ -460,7 +466,7 @@ function viewRoom(code) {
         <div class="room-grid"><div class="panel"><h2>👩‍🏫 給老師</h2>
           <p>請學生用自己的帳號登入，輸入教室編號 <b class="code">#${esc(room.code)}</b> 進入。</p>
           <p class="note">學生可以選「對戰電腦」或「連線對戰」。老師帳號沒有段考成績，不能下場對戰；對戰結果可以在「學習分析」查看。</p>
-        </div><div class="panel">${rulesHTML(s, true)}</div></div></section>`;
+        </div><div class="panel">${rulesHTML(s, true, room)}</div></div></section>`;
       return;
     }
     app.innerHTML = `
@@ -478,7 +484,7 @@ function viewRoom(code) {
           </div>
           <div class="lobby-status" hidden></div>
           <div id="onlinebox" hidden>
-            <input class="search" id="oppq" placeholder="🔍 搜尋同學暱稱或班級">
+            <input class="search" id="oppq" placeholder="🔍 搜尋同學暱稱">
             <div class="opp-list" id="opplist"></div>
           </div>
         </div>
@@ -494,7 +500,7 @@ function viewRoom(code) {
   });
 }
 
-/** 連線對戰的教室大廳：線上名單、挑戰、接受（同學之間只看得到暱稱、班級、頭像） */
+/** 連線對戰的教室大廳：線上名單、挑戰、接受（同學之間只看得到暱稱和頭像，看不到班級、學號） */
 function bindLobby(room, u, { list, onModeChange }) {
   let lobby = null, onlineList = [], waitBox = null, incoming = null;
   const lobbyStatus = app.querySelector('.lobby-status');
@@ -502,8 +508,8 @@ function bindLobby(room, u, { list, onModeChange }) {
   const q = () => app.querySelector('#oppq')?.value || '';
   const drawOnline = () => {
     const t = q().trim();
-    const arr = onlineList.filter(s => s.uid !== u.uid && (!t || s.name.includes(t) || (s.className || '').includes(t)));
-    list.innerHTML = arr.map(s => `<div class="opp">${avatarHTML(s.name, '', s.photo)}<div><b>${esc(s.name)}</b><small>${esc(s.className)}</small>
+    const arr = onlineList.filter(s => s.uid !== u.uid && (!t || s.name.includes(t)));
+    list.innerHTML = arr.map(s => `<div class="opp">${avatarHTML(s.name, '', s.photo)}<div><b>${esc(s.name)}</b>
         <div class="mini"><span class="online-dot">● 在線上</span></div></div>
         <button class="btn primary sm" data-online="${esc(s.uid)}">挑戰</button></div>`).join('')
       || '<p class="empty">目前沒有其他同學在這個教室線上。<br>請同學在自己的裝置進入同一個教室，並選「連線對戰」。</p>';
@@ -523,7 +529,7 @@ function bindLobby(room, u, { list, onModeChange }) {
         if (m.t === 'presence') { onlineList = m.online; if (curMode() === 'online') drawOnline(); }
         else if (m.t === 'challenged') {
           incoming?.close();
-          incoming = modal('⚔ 有人向你挑戰！', `<div class="challenge-msg">${avatarHTML(m.from.name, '', m.from.photo)}<p><b>${esc(m.from.className)} ${esc(m.from.name)}</b> 想和你對戰</p></div>
+          incoming = modal('⚔ 有人向你挑戰！', `<div class="challenge-msg">${avatarHTML(m.from.name, '', m.from.photo)}<p><b>${esc(m.from.name)}</b> 想和你對戰</p></div>
             <div class="row center"><button class="btn primary" id="acc">接受挑戰</button><button class="btn ghost" id="dec">拒絕</button></div>`);
           incoming.from = m.from.uid;
           incoming.el.querySelector('#acc').onclick = () => { lobby.send({ t: 'accept', from: m.from.uid }); incoming.el.innerHTML = '<p class="challenge-msg">開房中…</p>'; };
@@ -588,7 +594,7 @@ function viewTeacher(tab) {
 }
 
 async function teacherRooms(v, u, alive = () => true) {
-  const [rooms, banks] = await Promise.all([R.staffRooms(u), R.listBanks()]);
+  const [rooms, banks, st] = await Promise.all([R.staffRooms(u), R.listBanks(), R.settings(true)]);
   if (!alive()) return;
   const mine = r => r.ownerId === u.uid || u.role === 'admin';
   v.innerHTML = `
@@ -600,14 +606,19 @@ async function teacherRooms(v, u, alive = () => true) {
       ${banks.length ? `<input class="search sm full" id="bankq" placeholder="🔍 篩選題庫">
       <div class="bank-pick">${banks.map(b => `<label class="pick-row"><input type="checkbox" name="bank" value="${esc(b.id)}"><span><b>${esc(b.name)}</b><small>${esc(b.subject || '')}${b.subject ? '・' : ''}${b.count} 題・${esc(b.ownerName || '')}</small></span></label>`).join('')}</div>
       <p class="note" id="picksum">還沒選題庫</p>` : '<p class="empty">還沒有題庫，請先到「題庫管理」匯入。</p>'}
+      <details class="room-formula"><summary>⚙ 這個教室自訂數值科目（選填）</summary>
+        <p class="note">不勾「自訂」時，用學校註冊組設定的科目。例如這個教室只看國、英、數，可以在這裡改。</p>
+        <label class="pick-row"><input type="checkbox" id="fcustom"><span><b>這個教室用自訂科目</b></span></label>
+        <div id="fpick" hidden>${subjectPickerHTML(subjectUniverse(st), st)}</div>
+      </details>
       <button class="btn primary" ${banks.length ? '' : 'disabled'}>建立並產生教室編號</button>
       <p class="note">系統會自動產生 6 位數編號，學生可用編號或名稱搜尋進入。</p>
     </form>
     <div class="panel">
       <h2>🏟 ${u.role === 'admin' ? '全校教室' : '我的教室'}</h2>
-      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>編號</th><th>名稱</th><th>題庫</th><th>建立者</th><th></th></tr></thead><tbody>
-      ${rooms.map((r, i) => `<tr><td><b class="code">#${esc(r.code)}</b></td><td><a href="#/room/${encodeURIComponent(r.code)}">${esc(r.name)}</a></td><td>${esc(r.bankName || '—')}</td><td>${esc(r.ownerName || '')}</td>
-          <td>${mine(r) ? `<button class="btn ghost sm" type="button" data-del="${i}">刪除</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">還沒有教室</td></tr>'}
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>編號</th><th>名稱</th><th>題庫</th><th>數值科目</th><th>建立者</th><th></th></tr></thead><tbody>
+      ${rooms.map((r, i) => `<tr><td><b class="code">#${esc(r.code)}</b></td><td><a href="#/room/${encodeURIComponent(r.code)}">${esc(r.name)}</a></td><td>${esc(r.bankName || '—')}</td><td>${r.custom ? '<span class="tag ok">自訂</span>' : '<span class="tag">學校設定</span>'}</td><td>${esc(r.ownerName || '')}</td>
+          <td>${mine(r) ? `<div class="row wrap acts"><button class="btn ghost sm" type="button" data-formula="${i}">數值科目</button><button class="btn ghost sm" type="button" data-del="${i}">刪除</button></div>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">還沒有教室</td></tr>'}
       </tbody></table></div>
     </div>
   </div>`;
@@ -619,22 +630,52 @@ async function teacherRooms(v, u, alive = () => true) {
     const ids = picked(), sel = banks.filter(b => ids.includes(b.id));
     sum.textContent = ids.length ? `已選 ${ids.length} 個題庫，共 ${sel.reduce((s, b) => s + b.count, 0)} 題` : '還沒選題庫';
   });
+  const fc = v.querySelector('#fcustom'), fp = v.querySelector('#fpick');
+  if (fc) { fc.onchange = () => { fp.hidden = !fc.checked; }; bindSubjectPicker(fp); }
+  const roomFormula = root => ({ atkSubjects: pickedSubjects(root, 'atkSubjects'), defSubjects: pickedSubjects(root, 'defSubjects'), hpSubjects: pickedSubjects(root, 'hpSubjects') });
+  const formulaProblem = x => !x.atkSubjects.length ? '請至少勾選一個攻擊力科目' : !x.defSubjects.length ? '請至少勾選一個防禦力科目' : '';
   const bq = v.querySelector('#bankq');
   if (bq) bq.oninput = () => { const t = bq.value.trim(); f.querySelectorAll('.pick-row').forEach(r => { r.hidden = !!t && !r.textContent.includes(t); }); };
   f.onsubmit = e => {
     e.preventDefault();
     const ids = picked();
     if (!ids.length) return toast('請至少選一個題庫', 'bad');
+    const formula = fc?.checked ? roomFormula(fp) : null;
+    if (formula && formulaProblem(formula)) return toast(formulaProblem(formula), 'bad');
     busy(f.querySelector('button.primary'), async () => {
-      const r = await R.createRoom({ name: new FormData(f).get('name').trim(), bankIds: ids });
+      const r = await R.createRoom({ name: new FormData(f).get('name').trim(), bankIds: ids, formula });
       toast(`教室已建立，編號 #${r.code}`, 'good');
       await teacherRooms(v, u);
     });
   };
   v.onclick = async e => {
+    const fi = e.target.closest('[data-formula]')?.dataset.formula;
+    if (fi !== undefined) return editRoomFormula(rooms[fi], st, () => teacherRooms(v, u), roomFormula, formulaProblem);
     const i = e.target.closest('[data-del]')?.dataset.del; if (i === undefined) return;
     if (!(await ask('確定刪除這個教室？（作答紀錄會保留）', { ok: '刪除', danger: true }))) return;
     busy(e.target, async () => { await R.deleteRoom(rooms[i]); await teacherRooms(v, u); });
+  };
+}
+
+/** 改教室的數值科目（老師：自己的教室；註冊組：全校教室） */
+async function editRoomFormula(room, st, reload, roomFormula, formulaProblem) {
+  const full = await R.getRoom(room.code, session.get()?.schoolId);
+  const cur = full?.formula || null;
+  const m = modal(`「${esc(room.name)}」的數值科目`, `<form id="rf">
+    <label class="pick-row"><input type="radio" name="mode" value="school" ${cur ? '' : 'checked'}><span><b>用學校的設定</b><small>${esc((R.formulas()?.rules || []).slice(1, 4).join('；'))}</small></span></label>
+    <label class="pick-row"><input type="radio" name="mode" value="custom" ${cur ? 'checked' : ''}><span><b>這個教室自訂科目</b></span></label>
+    <div id="rfp" ${cur ? '' : 'hidden'}>${subjectPickerHTML(subjectUniverse(st, cur ? [...cur.atkSubjects, ...cur.defSubjects, ...cur.hpSubjects] : []), cur || st)}</div>
+    <p class="note">修改後，新開始的對戰才會套用。倍數（血量 ×${st.hpMul}、防禦 ×${st.defMul}）用學校的設定。</p>
+    <button class="btn primary">儲存</button></form>`, { wide: true });
+  const f = m.el.querySelector('#rf'), p = m.el.querySelector('#rfp');
+  bindSubjectPicker(p);
+  f.onchange = () => { p.hidden = f.querySelector('input[name="mode"]:checked').value !== 'custom'; };
+  f.onsubmit = ev => {
+    ev.preventDefault();
+    const custom = f.querySelector('input[name="mode"]:checked').value === 'custom';
+    const formula = custom ? roomFormula(p) : null;
+    if (formula && formulaProblem(formula)) return toast(formulaProblem(formula), 'bad');
+    busy(f.querySelector('.btn.primary'), async () => { await R.setRoomFormula(room.code, formula); m.close(); toast('已儲存', 'good'); reload(); });
   };
 }
 
@@ -739,9 +780,10 @@ async function adminGrades(v, u, alive = () => true) {
     <form class="panel" id="gform">
       <h2>📥 匯入段考成績</h2>
       <label>上傳 CSV<input type="file" name="file" accept=".csv,.txt,.tsv"></label>
-      <label>或從 Excel 複製貼上<textarea name="paste" rows="6" placeholder="學號,姓名,班級,國文,英文,數學,段考總成績,平均,考試名稱,信箱"></textarea></label>
+      <label>或從 Excel 複製貼上（含標題列）<textarea name="paste" rows="6" placeholder="學號　姓名　班級　國文　英文　數學　…"></textarea></label>
       <div class="row wrap"><button class="btn primary">匯入／更新</button><a class="btn ghost" href="samples/grades_sample.csv" download>下載範例檔</a></div>
-      <p class="note">必要欄位：<b>學號、姓名、國文、英文、數學</b>。同學號會更新成新成績。</p>
+      <p class="note">必要欄位：<b>學號、姓名</b>；其他欄位都當成科目，<b>每班的科目可以不一樣</b>。總分、平均、名次這類欄位會自動略過。</p>
+      <p class="note">分數只取數字的部分：<code>58*</code>、<code>＊45</code> 都會讀成數字；<b>空白的格子代表那科沒有分數</b>，不會算進平均。同學號會更新成新成績。</p>
       <p class="note">✅ 匯入時會<b>自動建立學生帳號</b>：帳號是學號，系統產生初始密碼，匯入後可以下載或列印帳號單發給學生。</p>
       <p class="note">「信箱」欄可省略：填了學生的 Gmail，學生就能直接用 Gmail 登入。</p>
       <div id="gprog" class="note"></div>
@@ -750,7 +792,7 @@ async function adminGrades(v, u, alive = () => true) {
       <div class="sec-head"><h2>🎓 學生數值</h2>
         <div class="row wrap"><select id="gcls"><option value="">選擇班級</option>${cls.map(c => `<option>${esc(c)}</option>`).join('')}</select>
         <input class="search sm" id="sq" placeholder="🔍 輸入學號查詢"></div></div>
-      <p class="note">🔒 學生只看得到等級（Lv.1～10），看不到下面的內部數值。</p>
+      <p class="note">🔒 學生只看得到等級（Lv.1～10），看不到下面的分數和內部數值。數值用的科目在「⚙ 數值設定」更改。</p>
       <div class="tbl-wrap"><table class="tbl" id="stbl"></table></div>
     </div>
   </div>`;
@@ -765,9 +807,12 @@ async function adminGrades(v, u, alive = () => true) {
     try { rows = await R.listStudents(no ? { no } : { className: c }); }
     catch (e) { tbl.innerHTML = `<tbody><tr><td class="empty">${esc(e.message)}</td></tr></tbody>`; return; }
     if (my !== seq) return;
-    tbl.innerHTML = `<thead><tr><th>學號</th><th>姓名</th><th>班級</th><th>國</th><th>英</th><th>數</th><th>平均</th><th class="hp">血量</th><th class="atk">攻擊</th><th class="def">防禦</th></tr></thead><tbody>
-    ${rows.map(x => `<tr><td>${esc(x.studentNo)}</td><td>${esc(x.name)}</td><td>${esc(x.className)}</td><td>${x.chinese}</td><td>${x.english}</td><td>${x.math}</td><td>${x.avgUsed}</td>
-      <td class="hp">${x.hp.toLocaleString()} <small>Lv.${x.hpLv}</small></td><td class="atk">${x.atk} <small>Lv.${x.atkLv}</small></td><td class="def">${x.def} <small>Lv.${x.defLv}</small></td></tr>`).join('') || '<tr><td colspan="10" class="empty">沒有符合的學生</td></tr>'}</tbody>`;
+    const subs = [...new Set(rows.flatMap(x => Object.keys(x.scores || {})))];
+    const cols = 6 + subs.length;
+    tbl.innerHTML = `<thead><tr><th>學號</th><th>姓名</th><th>班級</th>${subs.map(k => `<th>${esc(k)}</th>`).join('')}<th class="hp">血量</th><th class="atk">攻擊</th><th class="def">防禦</th></tr></thead><tbody>
+    ${rows.map(x => `<tr><td>${esc(x.studentNo)}</td><td>${esc(x.name)}${x.fallback.length ? ` <small class="warn-t" title="指定的科目沒有分數，改用所有科目的平均">⚠ ${esc(x.fallback.join('、'))}用全部科目</small>` : ''}</td><td>${esc(x.className)}</td>
+      ${subs.map(k => `<td>${x.scores[k] ?? '<span class="dim">—</span>'}</td>`).join('')}
+      <td class="hp">${x.hp.toLocaleString()} <small>平均 ${x.hpAvg}・Lv.${x.hpLv}</small></td><td class="atk">${x.atk} <small>Lv.${x.atkLv}</small></td><td class="def">${x.def} <small>平均 ${x.defAvg}・Lv.${x.defLv}</small></td></tr>`).join('') || `<tr><td colspan="${cols}" class="empty">沒有符合的學生</td></tr>`}</tbody>`;
   };
   await load();
   let t = null;
@@ -912,19 +957,55 @@ async function adminAccounts(v, u, alive = () => true) {
   await teachersPane();
 }
 
+/** 科目名稱比對（和伺服器一樣）：去空白括號；國語文＝國文、英語文＝英文 */
+const normSubj = x => { const k = String(x ?? '').replace(/[\s　()（）［］\[\]]/g, '').trim(); return /^國語文?$/.test(k) ? '國文' : /^英語文?$/.test(k) ? '英文' : k; };
+/** 數值科目用到的科目清單：學校匯入過的科目優先（用學校成績單上的名稱）+ 預設 + 已經選的，同一科只出現一次 */
+function subjectUniverse(s, extra = []) {
+  const seen = new Set(), out = [];
+  for (const x of [...(s.subjects || []), '國文', '英文', '數學', ...(s.atkSubjects || []), ...(s.defSubjects || []), ...(s.hpSubjects || []), ...extra]) {
+    const k = String(x || '').trim(), n = normSubj(k); if (!k || seen.has(n)) continue; seen.add(n); out.push(k);
+  }
+  return out;
+}
+/** 三組科目勾選（攻擊、防禦、血量）＋ 新增科目 */
+function subjectPickerHTML(all, f) {
+  const group = (key, title, note) => `<div class="subj-group" data-key="${key}"><div class="field-label">${title}</div>
+    <div class="subj-pick">${all.map(k => `<label class="chip-check"><input type="checkbox" name="${key}" value="${esc(k)}" ${(f[key] || []).some(x => normSubj(x) === normSubj(k)) ? 'checked' : ''}><span>${esc(k)}</span></label>`).join('')}</div>
+    ${note ? `<p class="note">${note}</p>` : ''}</div>`;
+  return `${group('atkSubjects', '⚔ 攻擊力 = 勾選科目的平均')}
+    ${group('defSubjects', '🛡 防禦力 = 勾選科目的平均 × 防禦倍數')}
+    ${group('hpSubjects', '❤ 血量 = 勾選科目的平均 × 血量倍數', '血量都不勾 = 用學生<b>所有有分數的科目</b>（預設）。')}
+    <div class="row wrap add-subj"><input class="sm" placeholder="還沒匯入過的科目，例如 物理" maxlength="20"><button type="button" class="btn ghost sm">＋ 加入科目</button></div>
+    <p class="note">平均只算學生<b>有分數</b>的科目：勾幾科、他有幾科有分數就除以幾。勾選的科目學生都沒有分數時，改用他所有科目的平均。</p>`;
+}
+function bindSubjectPicker(root) {
+  const add = root.querySelector('.add-subj');
+  if (!add) return;
+  add.querySelector('button').onclick = () => {
+    const inp = add.querySelector('input'), k = inp.value.trim().slice(0, 20);
+    if (!k) return;
+    root.querySelectorAll('.subj-group').forEach(g => {
+      if ([...g.querySelectorAll('input')].some(x => normSubj(x.value) === normSubj(k))) return;
+      const l = document.createElement('label'); l.className = 'chip-check';
+      l.innerHTML = `<input type="checkbox" name="${g.dataset.key}" value="${esc(k)}"><span>${esc(k)}</span>`;
+      g.querySelector('.subj-pick').appendChild(l);
+    });
+    inp.value = '';
+  };
+}
+const pickedSubjects = (root, key) => [...root.querySelectorAll(`input[name="${key}"]:checked`)].map(x => x.value);
+
 async function adminSettings(v, u, alive = () => true) {
   const s = await R.settings(true);
   if (!alive()) return;
-  const F = R.formulas()?.form || { hp: '血量倍數', sub: '科目數', atk: '', def: '防禦倍數', dmg: '' };
   v.innerHTML = `
   <form class="panel narrow" id="sform">
     <h2>⚙ 數值設定</h2>
-    <p class="note">🔒 這頁的公式只有老師、註冊組看得到，學生只看到等級（Lv.1～10）。</p>
-    <div class="formula"><b>${esc(F.hp)}</b><input type="number" step="0.1" name="hpMul" value="${s.hpMul}"></div>
-    <div class="formula sub">${esc(F.sub)}<input type="number" name="subjectCount" min="1" max="15" value="${s.subjectCount}"> 科</div>
-    <div class="formula"><b>${esc(F.atk)}</b></div>
-    <div class="formula"><b>${esc(F.def)}</b><input type="number" step="0.1" name="defMul" value="${s.defMul}"></div>
-    <div class="formula sub">${esc(F.dmg)}</div>
+    <p class="note">🔒 這頁的公式只有老師、註冊組看得到，學生只看到等級（Lv.1～10）。這裡是全校的預設，老師可以在自己的教室另外指定科目。</p>
+    ${subjectPickerHTML(subjectUniverse(s), s)}
+    <div class="formula"><b>❤ 血量倍數</b>平均 ×<input type="number" step="0.1" min="0.1" name="hpMul" value="${s.hpMul}"></div>
+    <div class="formula"><b>🛡 防禦倍數</b>平均 ×<input type="number" step="0.1" min="0" name="defMul" value="${s.defMul}"></div>
+    <div class="formula sub">傷害 = 攻擊力 × 攻擊星級 − 對方防禦力 × 對方防禦星級</div>
     <hr>
     <div class="formula"><b>預設手牌</b><input type="number" name="handSize" min="1" max="12" value="${s.handSize}"> 張</div>
     <div class="formula"><b>技能影響後最少</b><input type="number" name="handMin" min="1" max="12" value="${s.handMin}"> 張，<b>最多</b><input type="number" name="handMax" min="1" max="15" value="${s.handMax}"> 張</div>
@@ -934,10 +1015,15 @@ async function adminSettings(v, u, alive = () => true) {
     <div class="row"><button class="btn primary">儲存</button><button type="button" class="btn ghost" id="sreset">恢復預設</button></div>
   </form>`;
   const f = v.querySelector('#sform');
+  bindSubjectPicker(f);
   f.onsubmit = e => {
     e.preventDefault();
     const fd = new FormData(f), n = k => Number(fd.get(k));
-    const ns = { hpMul: n('hpMul'), subjectCount: n('subjectCount'), defMul: n('defMul'), handSize: n('handSize'), handMin: n('handMin'), handMax: n('handMax'), turnSeconds: n('turnSeconds'), revealSeconds: n('revealSeconds') };
+    const ns = { hpMul: n('hpMul'), defMul: n('defMul'), handSize: n('handSize'), handMin: n('handMin'), handMax: n('handMax'), turnSeconds: n('turnSeconds'), revealSeconds: n('revealSeconds'),
+      atkSubjects: pickedSubjects(f, 'atkSubjects'), defSubjects: pickedSubjects(f, 'defSubjects'), hpSubjects: pickedSubjects(f, 'hpSubjects'),
+      subjects: subjectUniverse(s, [...f.querySelectorAll('.subj-group[data-key="atkSubjects"] input')].map(x => x.value)) };
+    if (!ns.atkSubjects.length) return toast('請至少勾選一個攻擊力科目', 'bad');
+    if (!ns.defSubjects.length) return toast('請至少勾選一個防禦力科目', 'bad');
     if (ns.handMin > ns.handSize || ns.handSize > ns.handMax) return toast('需符合：最少 ≤ 預設 ≤ 最多', 'bad');
     busy(f.querySelector('.btn.primary'), async () => { await R.saveSettings(ns); toast('已儲存', 'good'); });
   };

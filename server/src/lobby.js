@@ -8,7 +8,7 @@ import { roomForBattle } from './api.js';
 
 const CHALLENGE_TTL = 60_000;
 /** 給其他同學看的資料：暱稱（或遮住第二個字的姓名）、班級、頭像，不給學號和真實姓名 */
-const pub = u => ({ uid: u.uid, name: u.display, className: u.className, photo: u.photo || '' });
+const pub = u => ({ uid: u.uid, name: u.display, photo: u.photo || '' });   // 同學之間只看得到暱稱和頭像，不給班級、學號
 
 export class Lobby extends DurableObject {
   constructor(ctx, env) {
