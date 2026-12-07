@@ -744,13 +744,15 @@ async function teacherBanks(v, u, alive = () => true) {
 /** list: [{ username, name, className, studentNo, code }] */
 function showCodes(title, list, schoolCode, schoolName) {
   if (!list.length) return toast('沒有需要發的初始密碼（大家都已經設定自己的密碼）', 'good');
+  const IMP = '（註冊組匯入的密碼）', pw = x => x.imported ? IMP : x.code;
   const m = modal(title, `
     <p class="note">初始密碼只用在第一次登入，登入後系統會要求改成自己的密碼。忘記時請在「帳號管理」重設。</p>
+    ${list.some(x => x.imported) ? '<p class="note">🔑 註冊組匯入的初始密碼只存加密後的結果，系統顯示不出來，請用你匯入時的名單發給學生。</p>' : ''}
     <div class="row wrap"><button class="btn primary" id="cdl">下載 CSV</button><button class="btn ghost" id="cprint">🖨 列印帳號單</button></div>
     <div class="tbl-wrap"><table class="tbl"><thead><tr><th>班級</th><th>姓名</th><th>學校代碼</th><th>帳號</th><th>初始密碼</th></tr></thead><tbody>
-    ${list.map(x => `<tr><td>${esc(x.className || '')}</td><td>${esc(x.name)}</td><td><code>${esc(schoolCode)}</code></td><td><code>${esc(x.username)}</code></td><td><code>${esc(x.code)}</code></td></tr>`).join('')}
+    ${list.map(x => `<tr><td>${esc(x.className || '')}</td><td>${esc(x.name)}</td><td><code>${esc(schoolCode)}</code></td><td><code>${esc(x.username)}</code></td><td>${x.imported ? '<span class="dim">註冊組匯入的密碼</span>' : `<code>${esc(x.code)}</code>`}</td></tr>`).join('')}
     </tbody></table></div>`, { wide: true });
-  m.el.querySelector('#cdl').onclick = () => D.downloadFile(`學霸_初始密碼_${stamp()}.csv`, D.toCSV([['網址', '學校代碼', '班級', '學號', '姓名', '帳號', '初始密碼'], ...list.map(x => [location.origin, schoolCode, x.className || '', x.studentNo || '', x.name, x.username, x.code])]));
+  m.el.querySelector('#cdl').onclick = () => D.downloadFile(`學霸_初始密碼_${stamp()}.csv`, D.toCSV([['網址', '學校代碼', '班級', '學號', '姓名', '帳號', '初始密碼'], ...list.map(x => [location.origin, schoolCode, x.className || '', x.studentNo || '', x.name, x.username, pw(x)])]));
   m.el.querySelector('#cprint').onclick = () => {
     const w = window.open('', '_blank');
     if (!w) return toast('瀏覽器擋住了新視窗，請改用「下載 CSV」', 'bad');
@@ -759,7 +761,7 @@ function showCodes(title, list, schoolCode, schoolName) {
       .s{border:1px dashed #999;border-radius:6px;padding:4mm 5mm;break-inside:avoid;font-size:11pt;line-height:1.7}
       .s b{font-size:13pt}code{font-size:13pt;font-weight:700;letter-spacing:.08em}.u{color:#666;font-size:9pt}</style>
       <div class="g">${list.map(x => `<div class="s"><b>學霸 XUEBA</b>　${esc(schoolName || '')}<br>${esc(x.className || '')} ${esc(x.name)}<br>
-      學校代碼：<code>${esc(schoolCode)}</code><br>帳號：<code>${esc(x.username)}</code><br>初始密碼：<code>${esc(x.code)}</code><br><span class="u">${esc(location.origin)}　第一次登入後請改成自己的密碼</span></div>`).join('')}</div>`);
+      學校代碼：<code>${esc(schoolCode)}</code><br>帳號：<code>${esc(x.username)}</code><br>初始密碼：${x.imported ? esc(IMP) : `<code>${esc(x.code)}</code>`}<br><span class="u">${esc(location.origin)}　第一次登入後請改成自己的密碼</span></div>`).join('')}</div>`);
     w.document.close(); setTimeout(() => w.print(), 300);
   };
 }
@@ -848,7 +850,7 @@ function accountActions(a) {
     <button class="btn ghost sm" data-act="${a.disabled ? 'enable' : 'disable'}" data-id="${esc(a.id)}">${a.disabled ? '啟用' : '停用'}</button>
     <button class="btn ghost sm danger-t" data-act="del" data-id="${esc(a.id)}">刪除</button></div>`;
 }
-const statusHTML = a => a.disabled ? '<span class="tag bad">已停用</span>' : a.hasPassword ? '<span class="tag ok">已設密碼</span>' : a.email && a.lastLoginAt ? '<span class="tag ok">Gmail 登入</span>' : '<span class="tag">尚未登入</span>';
+const statusHTML = a => a.disabled ? '<span class="tag bad">已停用</span>' : a.hasPassword ? '<span class="tag ok">已設密碼</span>' : a.importedPass ? '<span class="tag">匯入密碼・尚未改密碼</span>' : a.email && a.lastLoginAt ? '<span class="tag ok">Gmail 登入</span>' : '<span class="tag">尚未登入</span>';
 
 /** 綁定帳號操作按鈕；list() 取得目前列表，reload() 重新整理 */
 function bindAccountActions(root, list, reload, schoolCode) {
@@ -877,6 +879,40 @@ function bindAccountActions(root, list, reload, schoolCode) {
       const f = m.el.querySelector('#ed');
       f.onsubmit = ev => { ev.preventDefault(); const fd = new FormData(f); busy(f.querySelector('button'), async () => { await R.updateAccount(a.id, { name: fd.get('name'), email: fd.get('email') }); m.close(); toast('已儲存', 'good'); reload(); }); };
     }
+  };
+}
+
+/** 註冊組匯入學生的初始密碼（學號＋初始密碼），密碼在瀏覽器加密後才上傳 */
+function importPasswordsDialog(done) {
+  const m = modal('🔑 匯入學生初始密碼', `<form id="pform">
+    <p class="note">需要兩欄：<b>學號</b>、<b>初始密碼</b>（例如生日 <code>950312</code>）。學生要先在「成績匯入」建立帳號。</p>
+    <label>上傳 CSV<input type="file" name="file" accept=".csv,.txt,.tsv"></label>
+    <label>或從 Excel 複製貼上（含標題列）<textarea name="paste" rows="6" placeholder="學號　初始密碼"></textarea></label>
+    <label class="row" style="align-items:flex-start;gap:8px"><input type="checkbox" name="overwrite" style="width:auto;margin-top:4px"> <span>已經改過自己密碼的學生也換成這組密碼（他們的舊密碼會失效、所有裝置會被登出）</span></label>
+    <div class="row wrap"><button class="btn primary">匯入</button><button type="button" class="btn ghost" id="psample">下載範例檔</button></div>
+    <p class="note">密碼至少 6 個字，不能和學號一樣。密碼會在這台電腦先加密才上傳，系統之後也顯示不出來，請自己保留名單。</p>
+    <p class="note">學生用這組密碼第一次登入後，系統一樣會要求改成自己的密碼。忘記時用「重設密碼」會改回系統產生的初始密碼。</p>
+    <div id="pprog" class="note"></div></form>`);
+  const f = m.el.querySelector('#pform');
+  m.el.querySelector('#psample').onclick = () => D.downloadFile('學霸_初始密碼範例.csv', D.toCSV([['學號', '姓名', '初始密碼'], ['11201', '陳冠宇', '950312'], ['11202', '林欣妤', '951105']]));
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(f), file = fd.get('file');
+    const text = file && file.size ? await readFile(file) : fd.get('paste');
+    if (!String(text || '').trim()) return toast('請上傳檔案或貼上內容', 'bad');
+    const { records, errors } = D.parsePasswords(text);
+    if (!records.length) return toast(errors[0] || '沒有可匯入的資料', 'bad');
+    const overwrite = !!fd.get('overwrite');
+    if (overwrite && !(await ask(`確定要連已經改過密碼的學生也一起換掉？他們會被登出，要用這組密碼重新登入。`, { ok: '確定', danger: true }))) return;
+    const prog = m.el.querySelector('#pprog');
+    busy(f.querySelector('button'), async () => {
+      const r = await R.importInitPasswords(records, overwrite, (n, tot, what) => { prog.textContent = `${what}… ${n} / ${tot}`; });
+      const errs = [...errors, ...r.errors];
+      m.close(); done && done();
+      const skip = r.skipped.length ? `<p>${r.skipped.length} 位學生已經改過自己的密碼，沒有更換：${esc(r.skipped.slice(0, 30).join('、'))}${r.skipped.length > 30 ? ' …' : ''}</p>` : '';
+      if (errs.length || skip) modal('匯入結果', `<p>已設定 ${r.saved} 位學生的初始密碼。</p>${skip}${errs.length ? `<p>以下資料未匯入：</p><ul class="errs">${errs.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}`);
+      else toast(`已設定 ${r.saved} 位學生的初始密碼`, 'good');
+    });
   };
 }
 
@@ -929,7 +965,8 @@ async function adminAccounts(v, u, alive = () => true) {
       <div class="sec-head"><h2>🎓 學生帳號</h2>
         <div class="row wrap"><select id="acls"><option value="">選擇班級</option>${cls.map(c => `<option>${esc(c)}</option>`).join('')}</select>
           <input class="search sm" id="ano" placeholder="🔍 輸入學號查詢">
-          <button class="btn ghost sm" id="scodes" disabled>下載／列印本班初始密碼</button></div></div>
+          <button class="btn ghost sm" id="scodes" disabled>下載／列印本班初始密碼</button>
+          <button class="btn ghost sm" id="spass">🔑 匯入初始密碼</button></div></div>
       <p class="note">學生帳號在「成績匯入」時自動建立（帳號 = 學號）。刪除學生帳號會一起刪除成績。</p>
       <div class="tbl-wrap"><table class="tbl" id="atbl"></table></div>
     </div>`;
@@ -951,6 +988,7 @@ async function adminAccounts(v, u, alive = () => true) {
     box.querySelector('#acls').onchange = () => { box.querySelector('#ano').value = ''; load(); };
     box.querySelector('#ano').oninput = () => { clearTimeout(t); t = setTimeout(load, 500); };
     box.querySelector('#scodes').onclick = e => busy(e.target, async () => showCodes(`${box.querySelector('#acls').value} 初始密碼（尚未改密碼的學生）`, await R.initialCodes({ className: box.querySelector('#acls').value }), u.schoolId, u.schoolName));
+    box.querySelector('#spass').onclick = () => importPasswordsDialog(load);
     bindAccountActions(tbl, () => list, load, u.schoolId);
     await load();
   }

@@ -196,6 +196,47 @@ ok(r.status === 404, '別校註冊組不能管這個帳號');
 r = await call('GET', 'accounts', null, T);
 ok(r.status === 403, '老師不能管理帳號');
 
+console.log('── 註冊組匯入學生初始密碼');
+const { webcrypto: wc } = await import('node:crypto');
+const hx = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+async function hashPw(pw) {   // 和網頁 js/repo.js 一樣：在瀏覽器雜湊後才上傳
+  const salt = wc.getRandomValues(new Uint8Array(16));
+  const key = await wc.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return { s: hx(salt), h: hx(await wc.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 50000 }, key, 256)), i: 50000 };
+}
+r = await call('POST', 'accounts/initpass', { records: [
+  { studentNo: '11203', pass: await hashPw('950312') },
+  { studentNo: '11202', pass: await hashPw('951105') },
+  { studentNo: '99999', pass: await hashPw('999999') },
+  { studentNo: '11204', pass: { s: 'xx', h: 'yy', i: 5 } },
+] }, REG);
+ok(r.saved === 1 && r.skipped.join() === '11202' && r.errors.length === 2, '匯入初始密碼：已改過密碼的略過、找不到的學號和壞掉的資料擋下');
+r = await call('POST', 'accounts/initpass', { records: [{ studentNo: '11203', pass: await hashPw('950312') }] }, T);
+ok(r.status === 403, '老師不能匯入初始密碼');
+r = await call('POST', 'accounts/initpass', { records: [{ studentNo: '11203', pass: await hashPw('950312') }] }, X2);
+ok(r.saved === 0 && r.errors.length === 1, '別校註冊組改不到這間學校的學生');
+r = await login('abc', '11203', codes['11203']);
+ok(r.status === 403, '匯入後，系統產生的初始密碼不能再用');
+r = await login('abc', '11203', ' 950312 ');
+ok(r.token && r.me.mustChange, '用匯入的初始密碼登入，仍要求改密碼');
+let S3 = r.token;
+r = await call('GET', 'accounts/codes?className=' + encodeURIComponent('一年二班'), null, REG);
+const c3 = r.list?.find(x => x.studentNo === '11203');
+ok(c3 && c3.imported && c3.code === '', '帳號單標示「匯入的密碼」，不會回傳密碼');
+r = await call('GET', 'accounts?role=student&no=11203', null, REG);
+ok(r.accounts?.[0]?.importedPass === true && r.accounts[0].hasPassword === false, '帳號列表看得到「匯入密碼・尚未改密碼」');
+S3 = (await call('POST', 'me/password', { password: 'stu-pass-3' }, S3)).token;
+r = await login('abc', '11203', '950312');
+ok(r.status === 403, '改成自己的密碼後，匯入的初始密碼失效');
+r = await call('POST', 'accounts/initpass', { records: [{ studentNo: '11203', pass: await hashPw('newinit1') }], overwrite: true }, REG);
+ok(r.saved === 1 && !r.skipped.length, '勾選「已改過密碼的也換掉」');
+r = await call('GET', 'me', null, S3);
+ok(r.status === 401, '換掉後學生的登入失效');
+ok((await login('abc', '11203', 'stu-pass-3')).status === 403 && (await login('abc', '11203', 'newinit1')).me?.mustChange, '舊密碼失效，用新的初始密碼登入');
+r = await call('GET', 'accounts?role=student&no=11203', null, REG);
+r = await call('POST', 'accounts/' + r.accounts[0].id + '/reset', null, REG);
+ok((await login('abc', '11203', 'newinit1')).status === 403 && (await login('abc', '11203', r.code)).token, '重設密碼後改回系統產生的初始密碼');
+
 console.log('── 密碼錯太多次');
 for (let i = 0; i < 8; i++) await login('abc', '11202', 'bad' + i);
 r = await login('abc', '11202', 'stu-pass-2');

@@ -11,7 +11,7 @@
 import { verifyGoogleToken } from './auth.js';
 import { Store, ConflictError } from './db.js';
 import { currentUser, createSession, dropSession, forgetSessions, meOf, maskName } from './session.js';
-import { hashPassword, checkPassword, codeMaker, passwordProblem, safeEqual } from './crypto.js';
+import { hashPassword, checkPassword, codeMaker, passwordProblem, safeEqual, cleanPassRecord } from './crypto.js';
 import { DEFAULT_SETTINGS, NUM_SETTINGS, DEFAULT_SUBJECTS, statsOf, levelsOf, averagesOf, scoresOf, formulaText, mergeSettings, cleanSubjectList, normSubject } from './formula.js';
 
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -112,6 +112,7 @@ async function publicRoute(method, parts, body, env, store) {
     if (acc.lockUntil > Date.now()) deny(`密碼錯太多次，請 ${Math.ceil((acc.lockUntil - Date.now()) / 60000)} 分鐘後再試`);
     let ok = false;
     if (acc.pass) ok = await checkPassword(password, acc.pass);
+    else if (acc.initPass) ok = await checkPassword(password.trim(), acc.initPass);   // 註冊組匯入的初始密碼
     else if (env.SETUP_CODE) ok = safeEqual(password.trim().toLowerCase(), await (await codeMaker(env))(map.accountId, acc.resetN));
     if (!ok) {
       const n = (acc.failCount || 0) + 1;
@@ -194,7 +195,7 @@ function cleanNickname(v) {
 const accountOut = a => ({
   id: a.id, role: a.role, schoolId: a.schoolId || '', username: a.username, name: a.name || '', nickname: a.nickname || '',
   studentNo: a.studentNo || '', className: a.className || '', email: a.email || '', photo: a.photo || '',
-  disabled: !!a.disabled, hasPassword: !!a.pass, lastLoginAt: a.lastLoginAt || 0, createdAt: a.createdAt || 0,
+  disabled: !!a.disabled, hasPassword: !!a.pass, importedPass: !a.pass && !!a.initPass, lastLoginAt: a.lastLoginAt || 0, createdAt: a.createdAt || 0,
 });
 
 async function createStaffAccount(store, env, { schoolId, role, username, name, email }) {
@@ -216,7 +217,7 @@ async function createStaffAccount(store, env, { schoolId, role, username, name, 
 
 // ── 需要登入的功能 ─────────────────────────────────────────────
 async function route(method, [a, b, c, d], q, body, me, env, store, token) {
-  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula']);
+  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass']);
   const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
   const sid = me.schoolId;
   switch (M) {
@@ -235,7 +236,7 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
       if (acc.pass && !(await checkPassword(String(body.current ?? ''), acc.pass))) bad('目前的密碼不正確');
       const p = passwordProblem(body.password, acc.username); if (p) bad(p);
       const ver = (acc.sessVer || 0) + 1;
-      await store.set(`accounts/${me.uid}`, { pass: await hashPassword(body.password), sessVer: ver }, { merge: true });
+      await store.set(`accounts/${me.uid}`, { pass: await hashPassword(body.password), initPass: null, sessVer: ver }, { merge: true });
       forgetSessions();
       // 其他裝置的登入全部登出，這台換一組新的憑證
       const newToken = await createSession(store, { ...acc, id: me.uid, sessVer: ver }, true, 'password');
@@ -342,7 +343,8 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
       else rows = await store.query('accounts', [['schoolId', '==', sid], ['role', '==', 'teacher']], 1000);
       const code = await codeMaker(env);
       const list = [];
-      for (const r of rows.filter(x => !x.pass && canManage(me, x))) list.push({ username: r.username, name: r.name, studentNo: r.studentNo || '', className: r.className || '', role: r.role, schoolId: r.schoolId, code: await code(r.id, r.resetN) });
+      // 註冊組匯入的初始密碼只存雜湊，這裡拿不到，標示 imported（註冊組手上有自己的名單）
+      for (const r of rows.filter(x => !x.pass && canManage(me, x))) list.push({ username: r.username, name: r.name, studentNo: r.studentNo || '', className: r.className || '', role: r.role, schoolId: r.schoolId, imported: !!r.initPass, code: r.initPass ? '' : await code(r.id, r.resetN) });
       return { list: list.sort((x, y) => (x.studentNo || x.username).localeCompare(y.studentNo || y.username)) };
     }
     case 'PUT accounts/:': {
@@ -374,11 +376,12 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
       const code = await codeMaker(env);
       const n = (acc.resetN || 0) + 1;
       const next = { ...acc, resetN: n, sessVer: (acc.sessVer || 0) + 1, failCount: 0, lockUntil: 0 };
-      delete next.pass;
+      delete next.pass; delete next.initPass;
       await store.set(`accounts/${b}`, next);
       forgetSessions();
       return { ok: true, username: acc.username, code: await code(b, n) };
     }
+    case 'POST accounts/initpass': return importInitPasswords(body, me, store);
     case 'DELETE accounts/:': {
       const acc = await store.get(`accounts/${b}`);
       if (!acc || !canManage(me, acc)) notFound('找不到這個帳號');
@@ -665,6 +668,39 @@ async function importGrades(body, me, env, store) {
     forgetSessions();
   }
   return { saved, created, errors };
+}
+
+/**
+ * 註冊組匯入學生的初始密碼：records = [{ studentNo, pass: { s, h, i } }]（每批最多 400 人）
+ *   密碼在註冊組的瀏覽器先雜湊，伺服器不會拿到明文；學生用它第一次登入後必須改成自己的密碼。
+ *   已經改過自己密碼的學生預設略過；overwrite = true 時也一起換掉（舊密碼和所有登入失效）。
+ */
+async function importInitPasswords(body, me, store) {
+  adminOnly(me);
+  const sid = me.schoolId, overwrite = !!body.overwrite;
+  const list = Array.isArray(body.records) ? body.records.slice(0, 400) : bad('沒有資料');
+  const errors = [], skipped = [], recs = [], seen = new Set();
+  for (const r of list) {
+    const no = str(r.studentNo, 20), username = no.toLowerCase();
+    if (!/^[A-Za-z0-9_-]{1,20}$/.test(no)) { errors.push(`學號「${no}」格式不正確`); continue; }
+    if (seen.has(username)) { errors.push(`學號 ${no}：檔案裡重複出現`); continue; }
+    seen.add(username);
+    const pass = cleanPassRecord(r.pass);
+    if (!pass) { errors.push(`學號 ${no}：密碼資料不正確`); continue; }
+    recs.push({ no, username, pass });
+  }
+  const logins = await store.getMany('logins', recs.map(x => `${sid}|${x.username}`));
+  const accts = await store.getMany('accounts', [...logins.values()].map(x => x.accountId));
+  const ops = [];
+  for (const { no, username, pass } of recs) {
+    const login = logins.get(`${sid}|${username}`);
+    const acc = login && accts.get(login.accountId);
+    if (!acc || acc.role !== 'student' || acc.schoolId !== sid) { errors.push(`學號 ${no}：找不到這位學生的帳號（請先匯入成績）`); continue; }
+    if (acc.pass && !overwrite) { skipped.push(no); continue; }
+    ops.push({ path: `accounts/${login.accountId}`, merge: true, data: { initPass: pass, pass: null, sessVer: (acc.sessVer || 0) + 1, failCount: 0, lockUntil: 0 } });
+  }
+  if (ops.length) { await store.batch(ops); forgetSessions(); }
+  return { saved: ops.length, skipped, errors };
 }
 
 /** 各科分數：{ 科目: 分數 }。分數只取數字的部分（58* → 58），沒有數字的格子代表沒有分數 */

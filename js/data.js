@@ -60,7 +60,7 @@ const GRADE_ALIASES = {
   exam: ['考試', '考試名稱', '段考', 'exam'],
 };
 /** 不是科目的欄位：總分、平均、名次之類（不會被當成科目） */
-const NOT_SUBJECT = /^(座號|號碼|序號|編號|性別|身分證.*|生日|出生.*|總分|總成績|段考總成績|總計|合計|平均|.*平均.*|名次|.*排名|.*排|等第|.*等級|備註|說明|學分.*|班導.*|導師|total|sum|avg|average|rank|no|seat|note|remark)$/i;
+const NOT_SUBJECT = /^(座號|號碼|序號|編號|性別|身分證.*|生日|出生.*|.*密碼.*|帳號|password|總分|總成績|段考總成績|總計|合計|平均|.*平均.*|名次|.*排名|.*排|等第|.*等級|備註|說明|學分.*|班導.*|導師|total|sum|avg|average|rank|no|seat|note|remark)$/i;
 
 /** 分數只取數字的部分：「58*」→ 58、「＊45」→ 45；沒有數字（空白、缺考）代表沒有分數 */
 export function scoreOf(v) {
@@ -101,6 +101,35 @@ export function parseGrades(text) {
     records.push(rec);
   });
   return { records, subjects: subjCols.map(c => c.name), errors };
+}
+
+/**
+ * 解析學生初始密碼（CSV 檔或從 Excel 複製貼上）：必要欄位「學號」「初始密碼」（或「密碼」）
+ * 回傳 { records: [{ studentNo, password }], errors }
+ */
+export function parsePasswords(text) {
+  const rows = parseCSV(text);
+  let h = -1, ix = {};
+  for (let i = 0; i < Math.min(rows.length, 10) && h < 0; i++) {
+    const m = mapHeaders(rows[i], { studentNo: ['學號', '帳號', 'studentno', 'id', 'username'], password: ['初始密碼', '密碼', '預設密碼', 'password'], name: ['姓名', 'name'] });
+    if (m.studentNo !== undefined && m.password !== undefined) { h = i; ix = m; }
+  }
+  if (h < 0) return { records: [], errors: ['找不到標題列：需要有「學號」和「初始密碼」這兩欄'] };
+  const records = [], errors = [], seen = new Set();
+  rows.slice(h + 1).forEach(r => {
+    const get = k => ix[k] === undefined ? '' : String(r[ix[k]] ?? '').trim();
+    const studentNo = get('studentNo').replace(/\s/g, ''), password = get('password'), who = studentNo + (get('name') ? `（${get('name')}）` : '');
+    if (!studentNo && !password) return;   // 空白列
+    if (!studentNo) { errors.push(`密碼「${'*'.repeat(Math.min(password.length, 8))}」那一列沒有學號`); return; }
+    if (!password) { errors.push(`學號 ${who}：密碼空白`); return; }
+    if (password.length < 6) { errors.push(`學號 ${who}：密碼至少 6 個字`); return; }
+    if (password.length > 64) { errors.push(`學號 ${who}：密碼最多 64 個字`); return; }
+    if (password.toLowerCase() === studentNo.toLowerCase()) { errors.push(`學號 ${who}：密碼不能和帳號（學號）一樣`); return; }
+    if (seen.has(studentNo.toLowerCase())) { errors.push(`學號 ${who}：檔案裡重複出現`); return; }
+    seen.add(studentNo.toLowerCase());
+    records.push({ studentNo, password });
+  });
+  return { records, errors };
 }
 
 const Q_ALIASES = {

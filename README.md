@@ -12,6 +12,7 @@
 
 - 登入：**學校代碼＋帳號＋密碼**，或綁定好的 **Gmail**（需在 `site-config.js` 填 Firebase 設定）。超級管理員登入時學校代碼留空。
 - 新帳號有 8 碼初始密碼（由 `SETUP_CODE` 與帳號 ID 算出，不存在資料庫），第一次登入後必須改成自己的密碼。
+- 註冊組也可以**匯入學生的初始密碼**（帳號管理 › 學生 › 🔑 匯入初始密碼，例如用生日）：密碼在註冊組的瀏覽器先加密才上傳，資料庫只存雜湊；學生用它第一次登入後一樣必須改密碼。已經改過密碼的學生預設不會被換掉（可勾選一起換）；「重設密碼」會改回系統產生的初始密碼。
 - 密碼用 PBKDF2 加鹽雜湊；登入憑證只存 SHA-256；同一帳號錯 8 次鎖 10 分鐘；改密碼、重設、停用時舊的登入全部失效。
 - 學生互相看到的是**暱稱**，沒有暱稱時是名字第二個字換成 ○（王小明 → 王○明）；不會看到學號。
 - 學生只看到**等級**（Lv.1～10，0～9 分 Lv.1 … 90～100 分 Lv.10）。血量、攻擊力、防禦力、傷害的數字與公式只在伺服器上計算，公式說明只送給老師和註冊組。
@@ -39,6 +40,7 @@
 
 ## 匯入格式
 - 成績：必要欄位只有 `學號,姓名`；`班級、考試名稱、信箱` 選填，其他欄位都當成科目（總分、平均、名次、座號、備註等自動略過），每班科目可以不同。分數只取數字部分（`58*` → 58），空白代表沒有分數。見 `samples/grades_sample.csv`
+- 學生初始密碼：`學號,初始密碼`（`姓名` 可加可不加）。密碼至少 6 個字、不能和學號一樣；學生要先在成績匯入時建立帳號。
 - 題庫：`題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析`（見 `samples/questions_sample.csv`）
 
 ## 資料夾
@@ -57,7 +59,7 @@
 資料表 `docs(col, id, data JSON)`，另有 `battle_players(student_no, battle_id)`。
 ```
 schools/{學校代碼}                 name, disabled
-accounts/{帳號ID}                  schoolId, role(super|admin|teacher|student), username, name, nickname, studentNo, className, email, photo, pass{雜湊}, resetN, sessVer
+accounts/{帳號ID}                  schoolId, role(super|admin|teacher|student), username, name, nickname, studentNo, className, email, photo, pass{雜湊}, initPass{註冊組匯入的初始密碼雜湊}, resetN, sessVer
 logins/{學校代碼|帳號}             accountId（同校帳號不重複）
 emails/{信箱}                      accountId（Gmail 登入）
 sessions/{憑證雜湊}                accountId, ver, exp, via
@@ -71,7 +73,7 @@ battles/{id}、studentStats/{學校代碼|學號}、logs/{id}
 ## 開發者：本機測試（需要 Node.js，一般使用者不需要）
 ```bash
 cd server && npm install
-npm test        # 啟動本機伺服器 → 帳號與資料 API 50 項 ＋ 連線對戰 34 項
+npm test        # 啟動本機伺服器 → 帳號與資料 API 80 項 ＋ 連線對戰 33 項
 npm run dev     # 然後開 http://127.0.0.1:8787/?auth=dev（Gmail 登入改成輸入信箱）；安裝碼見 .dev.vars.example
 ```
 

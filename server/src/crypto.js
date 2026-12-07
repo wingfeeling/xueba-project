@@ -4,9 +4,11 @@
 //   • 登入憑證（session）：隨機 256 位元，資料庫只存它的 SHA-256
 //   • 初始密碼：由 Cloudflare 機密 SETUP_CODE 和帳號 ID 算出來（HMAC），不存在資料庫；
 //     註冊組可以隨時重新下載，學生第一次登入後必須改成自己的密碼
+//   • 註冊組匯入的初始密碼：在註冊組的瀏覽器先做 PBKDF2 雜湊，伺服器只存雜湊（initPass），
+//     一樣只能用來第一次登入，登入後必須改成自己的密碼
 // ─────────────────────────────────────────────────────────────
 const enc = new TextEncoder();
-const PBKDF2_ITER = 50000;
+export const PBKDF2_ITER = 50000;
 const CODE_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';   // 去掉容易看錯的 0 o 1 l i
 
 const toHex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -31,6 +33,14 @@ async function pbkdf2(password, saltBytes, iter) {
 export async function hashPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   return { s: toHex(salt), h: await pbkdf2(password, salt, PBKDF2_ITER), i: PBKDF2_ITER };
+}
+/** 檢查瀏覽器送來的密碼雜湊格式（{ s: 鹽 32 個 16 進位字, h: 雜湊 64 個字, i: 次數 }） */
+export function cleanPassRecord(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  const s = String(rec.s || ''), h = String(rec.h || ''), i = Number(rec.i);
+  // Cloudflare Workers 的 PBKDF2 最多 10 萬次
+  if (!/^[0-9a-f]{32}$/.test(s) || !/^[0-9a-f]{64}$/.test(h) || !Number.isInteger(i) || i < 10000 || i > 100000) return null;
+  return { s, h, i };
 }
 export async function checkPassword(password, rec) {
   if (!rec?.s || !rec?.h) return false;

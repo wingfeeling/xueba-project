@@ -97,6 +97,32 @@ export async function addTeacher(o) { return (await api('POST', 'accounts', o)).
 export const updateAccount = (id, patch) => api('PUT', 'accounts/' + enc(id), patch);
 export const resetAccount = id => api('POST', `accounts/${enc(id)}/reset`);
 export const deleteAccount = id => api('DELETE', 'accounts/' + enc(id));
+
+/** 在瀏覽器把密碼做 PBKDF2 加鹽雜湊（和伺服器一樣的算法），明文不會送出這台電腦 */
+const PBKDF2_ITER = 50000;
+async function hashInBrowser(password) {
+  if (!globalThis.crypto?.subtle) throw new Error('這個瀏覽器不能加密密碼，請用新版的 Chrome、Edge 或 Safari，並確認網址是 https 開頭');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PBKDF2_ITER }, key, 256);
+  const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+  return { s: hex(salt), h: hex(bits), i: PBKDF2_ITER };
+}
+/** 匯入學生初始密碼（每批 200 人）：records = [{ studentNo, password }]；overwrite = 已改過密碼的學生也換掉 */
+export async function importInitPasswords(records, overwrite, onProgress = () => { }) {
+  let saved = 0; const errors = [], skipped = [];
+  for (let i = 0; i < records.length; i += 200) {
+    const part = records.slice(i, i + 200), out = [];
+    for (let j = 0; j < part.length; j += 8) {   // 一次加密 8 筆
+      out.push(...await Promise.all(part.slice(j, j + 8).map(async x => ({ studentNo: x.studentNo, pass: await hashInBrowser(x.password) }))));
+      onProgress(i + Math.min(part.length, j + 8), records.length, '加密中');
+    }
+    const r = await api('POST', 'accounts/initpass', { records: out, overwrite: !!overwrite });
+    saved += r.saved; errors.push(...r.errors); skipped.push(...r.skipped);
+    onProgress(Math.min(records.length, i + 200), records.length, '上傳中');
+  }
+  return { saved, errors, skipped };
+}
 export async function initialCodes(params) { return (await api('GET', 'accounts/codes?' + new URLSearchParams(params))).list; }
 
 // ── 學校（超級管理員）──
