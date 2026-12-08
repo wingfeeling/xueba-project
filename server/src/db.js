@@ -10,7 +10,7 @@
 // 資料表第一次執行時自動建立，不需要在主控台執行任何 SQL。
 // ─────────────────────────────────────────────────────────────
 const SCHEMA_VERSION = 2;
-export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'rooms', 'battles', 'studentStats', 'logs'];
+export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'rooms', 'battles', 'studentStats', 'mastery', 'logs'];
 const INDEXES = [
   ['accounts', 'schoolId'], ['accounts', 'classKey'],
   ['rooms', 'ownerId'], ['rooms', 'schoolId'], ['rooms', 'name'], ['banks', 'schoolId'],
@@ -158,8 +158,11 @@ export class Store {
     this.count(await this.incStmt(path, inc, set).run());
   }
 
-  /** 對戰結束：一次寫入整場紀錄＋每位學生的累計統計（電腦對手不算），同一批完成 */
-  async saveBattle(battleId, record) {
+  /**
+   * 對戰結束：一次寫入整場紀錄＋每位學生的累計統計（電腦對手不算），同一批完成
+   * mastery：[{ key: '學校代碼|學號|題庫編號', data }]，每位學生在各題庫的熟練度（整筆取代）
+   */
+  async saveBattle(battleId, record, mastery = []) {
     await this.ready();
     const humans = record.players.filter(p => !p.ai);
     const doc = { ...record, playerNos: humans.map(p => `${record.schoolId}|${p.studentNo}`) };
@@ -176,6 +179,7 @@ export class Store {
       inc.timeMs = mine.reduce((a, x) => a + (x.timeMs || 0), 0);
       stmts.push(this.incStmt(`studentStats/${sk}`, inc, { schoolId: record.schoolId, studentNo: p.studentNo, name: p.name, className: p.className || '', classKey: `${record.schoolId}|${p.className || ''}`, lastBattleAt: record.endedAt || Date.now() }));
     }
+    for (const m of mastery) stmts.push(this.setStmt(`mastery/${m.key}`, m.data));
     (await this.db.batch(stmts)).forEach(r => this.count(r));
   }
 }

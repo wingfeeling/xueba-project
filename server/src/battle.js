@@ -11,6 +11,7 @@ import * as E from './engine.js';
 import { Store } from './db.js';
 import { mergeSettings } from './formula.js';
 
+export const masteryKey = (schoolId, studentNo, bankId) => `${schoolId}|${studentNo}|${bankId}`;
 const SAFETY_ALARM_MS = 30 * 60_000;   // 每 30 分鐘檢查一次是否有人離線不回來
 const CLEANUP_MS = 10 * 60_000;        // 結束 10 分鐘後清掉房間資料
 
@@ -40,10 +41,12 @@ export class BattleRoom extends DurableObject {
     if (await this.load()) throw new Error('房間已存在');
     const store = new Store(this.env);
     const ids = room.bankIds || [];
-    const [settings, roomDoc, banks, ...grades] = await Promise.all([
+    const mastKeys = players.flatMap(p => ids.map(id => masteryKey(room.schoolId, p.studentNo, id)));
+    const [settings, roomDoc, banks, mast, ...grades] = await Promise.all([
       store.get(`settings/${room.schoolId}`),
       store.get(`rooms/${room.code}`),   // 讀最新的教室自訂科目（不放進送給學生的房間資料）
       store.getMany('bankSecrets', ids),
+      store.getMany('mastery', mastKeys),   // 每位學生在這些題庫的熟練度（答對的題目少出、答錯的多出）
       ...players.map(p => store.get(`grades/${room.schoolId}|${p.studentNo}`)),
     ]);
     // 多個題庫合在一起出題（題目編號前面加上題庫編號，避免重複）
@@ -59,16 +62,27 @@ export class BattleRoom extends DurableObject {
     const now = Date.now();
     if (ai) { players = [players[0], { uid: 'ai', studentNo: 'AI', name: '電腦對手', display: '電腦對手', className: '', photo: '', ai: true }]; grades.push(grades[0]); }
     this.qmap = new Map(questions.map(q => [q.id, q]));
+    // 熟練度：資料庫存「題庫內的題目編號」，這場對戰用「題庫編號:題目編號」
+    const mastOf = p => {
+      const out = {};
+      for (const id of ids) {
+        const d = mast.get(masteryKey(room.schoolId, p.studentNo, id));
+        if (d && d.schoolId === room.schoolId && d.q) for (const [k, lv] of Object.entries(d.q)) out[`${id}:${k}`] = lv;
+      }
+      return out;
+    };
+    const mastery = players.map(p => p.ai ? {} : mastOf(p));
     this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className, ai: !!p.ai })) };
     this.g = E.createGame({
-      players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i] })),
+      players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i], mastery: mastery[i] })),
       bank: { questions }, settings: mergeSettings(settings || {}, roomDoc && roomDoc.schoolId === room.schoolId ? roomDoc.formula : null), now,   // 學校設定 + 教室自訂科目
     });
     this.g.aiIndex = ai ? 1 : -1;
     // 開局給雙方 15 秒連線的時間
     this.g.deadline = now + 15_000 + this.g.S.turnSeconds * 1000;
-    this.g.rows = 4;   // 下面這次 put 有 3 個鍵＋1 個鬧鐘
-    await this.ctx.storage.put({ g: this.g, meta: this.meta, bank: questions });
+    this.g.rows = 5;   // 下面這次 put 有 4 個鍵＋1 個鬧鐘
+    // mast：開局時的熟練度原始資料（含這場沒抽到的題目），結束時合併寫回
+    await this.ctx.storage.put({ g: this.g, meta: this.meta, bank: questions, mast: Object.fromEntries(mast) });
     if (ai) await this.armAI(now + 4000);
     else await this.ctx.storage.setAlarm(now + SAFETY_ALARM_MS);
     return { ok: true };
@@ -264,7 +278,9 @@ export class BattleRoom extends DurableObject {
     if (g.exported) return;
     this.record = E.exportRecord(g, this.qmap, { battleId: this.meta.battleId, schoolId: this.meta.room.schoolId, mode: this.meta.mode || 'online', roomCode: this.meta.room.code, roomName: this.meta.room.name, bankIds: this.meta.room.bankIds || [] });
     try {
-      await new Store(this.env).saveBattle(this.meta.battleId, this.record);
+      const mastery = await this.masteryOps();
+      await new Store(this.env).saveBattle(this.meta.battleId, this.record, mastery);
+      this.savedMastery = mastery;
       g.exported = true;
       g.rows = (g.rows || 0) + 1;
       await this.save();
@@ -275,6 +291,27 @@ export class BattleRoom extends DurableObject {
       await this.save();
       await this.ctx.storage.setAlarm(Date.now() + 60_000 * Math.min(30, g.exportTries));
     }
+  }
+
+  /** 結束時要寫回的熟練度：只寫這場有作答的（學生, 題庫） */
+  async masteryOps() {
+    const g = this.g, sid = this.meta.room.schoolId, ids = this.meta.room.bankIds || [];
+    const orig = (await this.ctx.storage.get('mast')) || {};
+    const ops = [];
+    g.P.forEach((p, pi) => {
+      if (p.ai) return;
+      const touched = new Set(g.history.filter(h => h.pi === pi).map(h => String(h.qid).split(':')[0]));
+      for (const bankId of ids) {
+        if (!touched.has(bankId)) continue;
+        const key = masteryKey(sid, p.studentNo, bankId), pre = bankId + ':';
+        const q = { ...((orig[key] && orig[key].schoolId === sid && orig[key].q) || {}) };
+        // 這場有載入的題目以對戰結果為準（等級 0 就刪掉）；沒載入的保留原值
+        for (const id of this.qmap.keys()) if (id.startsWith(pre)) delete q[id.slice(pre.length)];
+        for (const [id, lv] of Object.entries(p.mw || {})) if (id.startsWith(pre) && lv > 0) q[id.slice(pre.length)] = lv;
+        ops.push({ key, data: { schoolId: sid, studentNo: p.studentNo, bankId, q, updatedAt: Date.now() } });
+      }
+    });
+    return ops;
   }
 
   async alarm() {
@@ -303,5 +340,5 @@ export class BattleRoom extends DurableObject {
   }
 
   /** 本機模擬測試用：取出寫進資料庫的紀錄 */
-  async devRecord() { return this.record && { ...this.record, _rows: this.g?.rows }; }
+  async devRecord() { return this.record && { ...this.record, _rows: this.g?.rows, _mastery: this.savedMastery || null }; }
 }

@@ -6,7 +6,7 @@
     "build:web": "esbuild ../js/app.js --bundle --format=iife --target=es2020 --charset=utf8 --outfile=../js/app.bundle.js",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev --env-file .dev.vars.example --port 8787",
-    "test": "node test/run-local.mjs"
+    "test": "node test/mastery.mjs && node test/run-local.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.0",

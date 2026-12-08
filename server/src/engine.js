@@ -9,6 +9,25 @@ import { DEFAULT_SETTINGS, statsOf, levelsOf, mergeSettings } from './formula.js
 export { DEFAULT_SETTINGS, statsOf };
 
 const STAR_W = { 1: 30, 2: 27, 3: 21, 4: 14, 5: 8 };
+
+// ── 熟練度：答對的題目越來越少出現，答錯再變多（但不會比沒做過的題目多）──
+// 每位學生每題記一個熟練等級 0～5（0＝沒做過或還不熟，不存）。
+// 答對 +1；答錯或時間到 −2（最低 0）。出題時每題的權重：
+//   等級 0：1（和沒做過的題目一樣，這是上限）
+//   等級 1：0.5　等級 2：0.25　等級 3：0.12　等級 4：0.06　等級 5：0.03（最低，不會變成 0）
+// 例：連續答對 5 次的題目，出現機會約是沒做過題目的 3%；之後答錯一次就回到 0.12。
+export const MASTERY_W = [1, 0.5, 0.25, 0.12, 0.06, 0.03];
+export const MASTERY_MAX = MASTERY_W.length - 1;
+export const masteryWeight = lv => MASTERY_W[clampLv(lv)];
+const clampLv = lv => Math.max(0, Math.min(MASTERY_MAX, Number.isInteger(lv) ? lv : 0));
+/** 答題後的新等級 */
+export const nextMastery = (lv, ok) => ok ? Math.min(MASTERY_MAX, clampLv(lv) + 1) : Math.max(0, clampLv(lv) - 2);
+function learn(p, qid, ok) {
+  if (p.ai) return;
+  const mw = p.mw || (p.mw = {});
+  const lv = nextMastery(mw[qid] || 0, ok);
+  if (lv) mw[qid] = lv; else delete mw[qid];
+}
 export const SKILL_KINDS = ['draw', 'jam', 'heal', 'power'];
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -25,7 +44,8 @@ function weighted(pairs, rng) {
 
 /**
  * 建立新對戰
- * @param {object} o { players:[{uid,studentNo,name,className,grade}], bank:{questions}, settings, now, rng }
+ * @param {object} o { players:[{uid,studentNo,name,className,grade,mastery}], bank:{questions}, settings, now, rng }
+ *   mastery：這位學生各題的熟練等級 { 題目編號: 1～5 }（可省略）
  */
 export function createGame({ players, bank, settings, now, rng = Math.random }) {
   // 學校設定 + 教室自訂科目（battle.js 已合併好）；數字設定缺的用預設值
@@ -45,6 +65,7 @@ export function createGame({ players, bank, settings, now, rng = Math.random }) 
         hand: [], handLimit: S.handSize, defStar: 0,
         next: { handDelta: 0, heal: 0, atkBuff: 0 }, cur: { atkBuff: 0 },
         answered: 0, correct: 0, dmgDealt: 0,
+        mw: p.ai ? {} : cleanMastery(p.mastery, qs),
       };
     }),
   };
@@ -55,19 +76,39 @@ export function createGame({ players, bank, settings, now, rng = Math.random }) 
   return g;
 }
 
-function pickQuestion(g, qs, star, rng) {
-  const pool = qs.filter(q => q.star === star);
+// 只留這場題庫裡有的題目、合法的等級
+function cleanMastery(m, qs) {
+  const out = {};
+  if (!m || typeof m !== 'object') return out;
+  for (const q of qs) { const lv = clampLv(m[q.id]); if (lv) out[q.id] = lv; }
+  return out;
+}
+
+/**
+ * 依熟練度出題：每題出現的機會 ∝ 星級權重 ÷ 該星級題數 × 熟練權重。
+ * 所以學生沒做過、或答錯退回等級 0 的題目，機會和原本完全一樣；答對過的題目變少，
+ * 讓出來的機會自然分給還不熟的題目。同一場已經出過的題目先不重複（題目用完才重複）。
+ */
+function pickQuestion(g, pool, rng, mw) {
   const fresh = pool.filter(q => !g.usedQ.includes(q.id));
   const from = fresh.length ? fresh : pool;
-  const q = from[Math.floor(rng() * from.length)];
+  const q = weighted(from.map(x => [x, masteryWeight(mw[x.id] || 0)]), rng);
   g.usedQ.push(q.id);
   if (g.usedQ.length > 400) g.usedQ.splice(0, 100);
   return q;
 }
-function drawCard(g, qs, forceAtk, rng) {
+function drawCard(g, qs, forceAtk, rng, p) {
   const type = forceAtk ? 'atk' : weighted([['atk', 42], ['def', 32], ['skl', 26]], rng);
-  const star = weighted(g.starsAvail.map(s => [s, STAR_W[s]]), rng);
-  const c = { id: 'c' + (++g.cardSeq), type, star, qid: pickQuestion(g, qs, star, rng).id };
+  const mw = (p && p.mw) || {};
+  const pools = new Map(g.starsAvail.map(s => [s, []]));
+  for (const q of qs) pools.get(q.star)?.push(q);
+  // 星級的機會＝原本的星級權重 × 這個星級題目的平均熟練權重（全部沒做過時就是原本的星級權重）
+  const avail = g.starsAvail.filter(s => pools.get(s).length);
+  const star = weighted(avail.map(s => {
+    const pool = pools.get(s);
+    return [s, STAR_W[s] * pool.reduce((a, q) => a + masteryWeight(mw[q.id] || 0), 0) / pool.length];
+  }), rng);
+  const c = { id: 'c' + (++g.cardSeq), type, star, qid: pickQuestion(g, pools.get(star), rng, mw).id };
   if (type === 'skl') c.skill = SKILL_KINDS[Math.floor(rng() * 4)];
   return c;
 }
@@ -76,9 +117,9 @@ function refill(g, p, qs, rng) {
   const need = p.handLimit - p.hand.length;
   for (let i = 0; i < need; i++) {
     const last = i === need - 1;
-    p.hand.push(drawCard(g, qs, last && !p.hand.some(c => c.type === 'atk'), rng));
+    p.hand.push(drawCard(g, qs, last && !p.hand.some(c => c.type === 'atk'), rng, p));
   }
-  if (p.hand.length && !p.hand.some(c => c.type === 'atk')) p.hand[p.hand.length - 1] = drawCard(g, qs, true, rng);
+  if (p.hand.length && !p.hand.some(c => c.type === 'atk')) p.hand[p.hand.length - 1] = drawCard(g, qs, true, rng, p);
 }
 
 function pushLog(g, text, cls = '') { g.log.push({ text, cls }); if (g.log.length > 30) g.log.shift(); }
@@ -134,6 +175,7 @@ export function answerCard(g, qmap, pi, cardId, chosen, openedAt, now) {
   p.hand.splice(idx, 1);
   if (c.type === 'atk') g.attackUsed = true;
   p.answered++; if (ok) p.correct++;
+  learn(p, q.id, ok);
   const timeMs = openedAt ? Math.max(0, now - openedAt) : null;
   g.history.push({ pi, turnNo: g.turnNo, type: c.type, star: c.star, skill: c.skill || null, qid: q.id, chosen: k, correct: ok, timeout: false, timeMs, ts: now });
 
@@ -196,6 +238,7 @@ export function recordTimeout(g, qmap, pi, cardId, openedAt, now) {
   const c = p.hand[idx];
   p.hand.splice(idx, 1);
   p.answered++;
+  learn(p, c.qid, false);
   g.history.push({ pi, turnNo: g.turnNo, type: c.type, star: c.star, skill: c.skill || null, qid: c.qid, chosen: -1, correct: false, timeout: true, timeMs: openedAt ? now - openedAt : null, ts: now });
 }
 

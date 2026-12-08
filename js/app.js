@@ -679,6 +679,12 @@ async function editRoomFormula(room, st, reload, roomFormula, formulaProblem) {
   };
 }
 
+// 現成的練習題庫（samples/banks/），依技能檢定學科範圍自編，不是官方題目
+const PRESET_BANKS = [
+  { name: '建築製圖-手繪圖', subject: '建築製圖', file: '建築製圖-手繪圖.csv' },
+  { name: '建築製圖-電腦繪圖', subject: '建築製圖', file: '建築製圖-電腦繪圖.csv' },
+  { name: '共同科目（90006～90009）', subject: '共同科目', file: '共同科目-90006~90009.csv' },
+];
 async function teacherBanks(v, u, alive = () => true) {
   const banks = await R.listBanks();
   if (!alive()) return;
@@ -689,10 +695,13 @@ async function teacherBanks(v, u, alive = () => true) {
       <h2>📥 匯入題庫</h2>
       <label>題庫名稱<input name="name" required placeholder="例如 汽車修護丙級 引擎"></label>
       <label>科目<input name="subject" placeholder="例如 汽修"></label>
-      <label>上傳 CSV（可用 Excel 另存「CSV UTF-8」）<input type="file" name="file" accept=".csv,.txt,.tsv"></label>
-      <label>或直接從 Excel 複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
+      <label>上傳 CSV 或技能檢定題庫 PDF<input type="file" name="file" accept=".csv,.txt,.tsv,.pdf"></label>
+      <label>或直接從 Excel（或題庫 PDF）複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
       <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/questions_sample.csv" download>下載範例檔</a></div>
-      <p class="note">欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。</p>
+      <p class="note">CSV 欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。Excel 請另存「CSV UTF-8」。</p>
+      <p class="note">🏅 <b>技能檢定學科題庫</b>：從勞動部技能檢定中心下載的題庫 PDF 可以直接上傳，「工作項目」會當成科目。遊戲是四選一，所以複選題和需要看圖的題目不會匯入；官方沒有難度，星級依題目長短自動分。</p>
+      <div class="field-label">📦 現成練習題庫（按一下就加入全校題庫）</div>
+      <div class="row wrap">${PRESET_BANKS.map((b, i) => `<button class="btn ghost sm" type="button" data-preset="${i}">＋ ${esc(b.name)}</button>`).join('')}</div>
     </form>
     <div class="panel">
       <h2>📚 全校題庫</h2>
@@ -705,18 +714,39 @@ async function teacherBanks(v, u, alive = () => true) {
     e.preventDefault();
     const f = new FormData(e.target);
     const file = f.get('file');
-    const text = file && file.size ? await readFile(file) : f.get('paste');
-    if (!String(text || '').trim()) return toast('請上傳檔案或貼上內容', 'bad');
-    const { questions, errors } = D.parseQuestions(text);
-    if (!questions.length) return toast(errors[0] || '沒有可匯入的題目', 'bad');
-    busy(e.target.querySelector('button'), async () => {
+    const isPdf = file && file.size && (/\.pdf$/i.test(file.name) || file.type === 'application/pdf');
+    const btn = e.target.querySelector('button');
+    busy(btn, async () => {
+      let text;
+      try { text = isPdf ? await D.pdfToText(file) : file && file.size ? await readFile(file) : f.get('paste'); }
+      catch (err) { return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : '檔案讀不出來', 'bad'); }
+      if (!String(text || '').trim()) return toast(isPdf ? 'PDF 裡沒有文字（可能是掃描圖檔）' : '請上傳檔案或貼上內容', 'bad');
+      const official = isPdf || D.looksOfficial(text);
+      const { questions, errors, skipped } = official ? D.parseOfficialBank(text) : D.parseQuestions(text);
+      if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? '這份題庫都是複選題或看圖題，沒有可匯入的題目' : '沒有可匯入的題目'), 'bad');
       await R.addBank({ name: f.get('name').trim(), subject: f.get('subject').trim(), questions });
-      if (errors.length) modal('部分題目未匯入', `<p>成功匯入 ${questions.length} 題，以下 ${errors.length} 列有問題：</p><ul class="errs">${errors.map(x => `<li>${esc(x)}</li>`).join('')}</ul>`);
+      const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `需要看圖的題目 ${skipped.figure} 題`].filter(Boolean) : [];
+      if (errors.length || skip.length) modal(errors.length ? '部分題目未匯入' : '匯入完成', `<p>成功匯入 ${questions.length} 題${official ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map(s => `${s}★ ${questions.filter(q => q.star === s).length}`).join('、')}）` : ''}。</p>
+        ${skip.length ? `<p>遊戲是四選一，略過${skip.join('、')}。</p>` : ''}
+        ${errors.length ? `<p>以下 ${errors.length} 筆有問題：</p><ul class="errs">${errors.slice(0, 200).map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}`);
       else toast(`成功匯入 ${questions.length} 題`, 'good');
       await teacherBanks(v, u);
     });
   };
   v.onclick = async e => {
+    const pi = e.target.closest('[data-preset]')?.dataset.preset;
+    if (pi !== undefined) {
+      const pb = PRESET_BANKS[pi];
+      if (banks.some(b => b.name === pb.name) && !(await ask(`全校題庫已經有「${pb.name}」，還要再加入一份嗎？`, { ok: '再加入一份' }))) return;
+      return busy(e.target, async () => {
+        const r = await fetch(`samples/banks/${encodeURIComponent(pb.file)}`);
+        if (!r.ok) throw new Error('題庫檔讀取失敗');
+        const { questions } = D.parseQuestions(await r.text());
+        await R.addBank({ name: pb.name, subject: pb.subject, questions });
+        toast(`已加入「${pb.name}」${questions.length} 題`, 'good');
+        await teacherBanks(v, u);
+      });
+    }
     const vi = e.target.closest('[data-vbank]')?.dataset.vbank;
     const di = e.target.closest('[data-delbank]')?.dataset.delbank;
     if (di !== undefined) {

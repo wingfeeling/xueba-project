@@ -284,6 +284,132 @@
     });
     return { questions, errors };
   }
+  function looksOfficial(text) {
+    const t = String(text || "");
+    return /[①②③④]/.test(t) && /\d{1,4}\s*[.．、]\s*[（(]\s*[1-4]{1,4}\s*[)）]/.test(t);
+  }
+  var NOISE = [
+    /^\s*\d{5}\s*\S.*(共同科目|甲級|乙級|丙級|單一級|不分級)\s*$/,
+    // 職類表頭，例如「90006 職業安全衛生共同科目 不分級」
+    /^\s*第\s*\d+\s*頁/,
+    /^\s*[-–—]?\s*\d+\s*[-–—]?\s*$/,
+    /^\s*\d+\s*\/\s*\d+\s*$/,
+    /^\s*(單選題|複選題|選擇題)\s*[:：]?\s*$/
+  ];
+  var CJK = "[\\u2e80-\\u9fff\\uff00-\\uffef①②③④。，、；：？！（）「」]";
+  var joinCJK = (s) => s.replace(new RegExp(`(${CJK})\\s+(?=${CJK})`, "g"), "$1").replace(/\s+/g, " ").trim();
+  var RADICAL = { "⺠": "民", "⻑": "長", "⻄": "西", "⻘": "青", "⻝": "食", "⺟": "母", "⻆": "角", "⻤": "鬼", "⻣": "骨", "⻨": "麥", "⻩": "黃", "⻭": "齒", "⻯": "龍", "⻜": "飛", "⻢": "馬", "⻰": "龍", "⺩": "王", "⺮": "竹", "⺶": "羊", "⻌": "辶", "⻍": "辶" };
+  function parseOfficialBank(text) {
+    const lines = String(text || "").replace(/[\u2e80-\u2fdf]/g, (c) => RADICAL[c] || c.normalize("NFKC")).replace(/\r/g, "").split("\n");
+    const parts = [];
+    for (const line of lines) {
+      if (NOISE.some((r) => r.test(line))) continue;
+      const m2 = line.match(/工作項目\s*(\d+)\s*[:：]\s*(.*)$/);
+      if (m2) {
+        const before = line.slice(0, m2.index);
+        if (before.trim() && !NOISE.some((r) => r.test(before))) parts.push(before);
+        parts.push(`${m2[2].trim()}`);
+        continue;
+      }
+      parts.push(line);
+    }
+    const all = parts.join("\n");
+    const re = /(^|[\s。．？?！!）)\u0001])(\d{1,4})\s*[.．、]\s*[（(]\s*([1-4]{1,4})\s*[)）]/g;
+    const anchors = [];
+    let m, prev = 0;
+    while (m = re.exec(all)) {
+      const n = +m[2];
+      if (n !== prev + 1 && n !== 1) continue;
+      anchors.push({ n, ans: m[3], start: m.index + m[1].length, body: m.index + m[0].length });
+      prev = n;
+    }
+    const subjectAt = (pos) => {
+      const i = all.lastIndexOf("", pos - 1);
+      if (i < 0) return "";
+      const j = all.lastIndexOf("", i - 1);
+      return j < 0 ? "" : all.slice(j + 1, i);
+    };
+    const questions = [], errors = [], skipped = { multi: 0, figure: 0, bad: 0 };
+    anchors.forEach((a, k) => {
+      const end = k + 1 < anchors.length ? anchors[k + 1].start : all.length;
+      const raw2 = all.slice(a.body, end).replace(/\u0001[^\u0001]*\u0001/g, " ");
+      const subject = joinCJK(subjectAt(a.start)).slice(0, 20);
+      const where = `${subject ? subject + " " : ""}第 ${a.n} 題`;
+      if (a.ans.length > 1) {
+        skipped.multi++;
+        return;
+      }
+      const pos = ["①", "②", "③", "④"].map((s) => raw2.indexOf(s));
+      if (pos.some((p) => p < 0) || pos.some((p, i) => i && p < pos[i - 1])) {
+        skipped.bad++;
+        errors.push(`${where}：找不到四個選項 ①～④`);
+        return;
+      }
+      const qtext = joinCJK(raw2.slice(0, pos[0]));
+      const options = pos.map((p, i) => joinCJK(raw2.slice(p + 1, i < 3 ? pos[i + 1] : void 0)).replace(/[。．\s]+$/, ""));
+      if (!qtext) {
+        skipped.bad++;
+        errors.push(`${where}：題目空白`);
+        return;
+      }
+      if (/(如|下|右|左|上|附)\s*圖|圖\s*示\s*為/.test(qtext) || options.some((o) => !o)) {
+        skipped.figure++;
+        return;
+      }
+      questions.push({ id: uid("q"), text: qtext.slice(0, 500), options: options.map((o) => o.slice(0, 200)), answer: +a.ans - 1, star: 0, subject, explain: "" });
+    });
+    const order = questions.map((q, i) => [i, (q.text + q.options.join("")).length]).sort((x, y) => x[1] - y[1]);
+    const cut = [0.25, 0.5, 0.7, 0.88];
+    order.forEach(([i], r) => {
+      const p = order.length > 1 ? r / order.length : 0;
+      questions[i].star = 1 + cut.filter((c) => p >= c).length;
+    });
+    if (!anchors.length) errors.push("找不到「1. (3) 題目①…②…③…④…」格式的題目");
+    return { questions, errors, skipped };
+  }
+  var PDFJS = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+  var pdfjsP = null;
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    return pdfjsP || (pdfjsP = new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = PDFJS + "pdf.min.js";
+      s.onload = () => {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.js";
+        res(window.pdfjsLib);
+      };
+      s.onerror = () => {
+        pdfjsP = null;
+        rej(new Error("PDF 讀取工具載入失敗，請檢查網路後再試"));
+      };
+      document.head.appendChild(s);
+    }));
+  }
+  async function pdfToText(file) {
+    const lib = await loadPdfJs();
+    const pdf = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    const out = [];
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const tc = await (await pdf.getPage(p)).getTextContent();
+      let line = "", y = null;
+      for (const it of tc.items) {
+        const iy = it.transform ? it.transform[5] : y;
+        if (y !== null && iy !== null && Math.abs(iy - y) > 2 && line) {
+          out.push(line);
+          line = "";
+        }
+        line += it.str;
+        y = iy;
+        if (it.hasEOL) {
+          out.push(line);
+          line = "";
+          y = null;
+        }
+      }
+      if (line) out.push(line);
+    }
+    return out.join("\n");
+  }
   function downloadFile(name, content, mime = "text/csv;charset=utf-8") {
     if (sandboxed) return showText(name, String(content).replace(/^\ufeff/, ""));
     const blob = new Blob([content], { type: mime });
@@ -2122,6 +2248,11 @@
       });
     };
   }
+  var PRESET_BANKS = [
+    { name: "建築製圖-手繪圖", subject: "建築製圖", file: "建築製圖-手繪圖.csv" },
+    { name: "建築製圖-電腦繪圖", subject: "建築製圖", file: "建築製圖-電腦繪圖.csv" },
+    { name: "共同科目（90006～90009）", subject: "共同科目", file: "共同科目-90006~90009.csv" }
+  ];
   async function teacherBanks(v, u, alive = () => true) {
     const banks = await listBanks();
     if (!alive()) return;
@@ -2132,10 +2263,13 @@
       <h2>📥 匯入題庫</h2>
       <label>題庫名稱<input name="name" required placeholder="例如 汽車修護丙級 引擎"></label>
       <label>科目<input name="subject" placeholder="例如 汽修"></label>
-      <label>上傳 CSV（可用 Excel 另存「CSV UTF-8」）<input type="file" name="file" accept=".csv,.txt,.tsv"></label>
-      <label>或直接從 Excel 複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
+      <label>上傳 CSV 或技能檢定題庫 PDF<input type="file" name="file" accept=".csv,.txt,.tsv,.pdf"></label>
+      <label>或直接從 Excel（或題庫 PDF）複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
       <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/questions_sample.csv" download>下載範例檔</a></div>
-      <p class="note">欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。</p>
+      <p class="note">CSV 欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。Excel 請另存「CSV UTF-8」。</p>
+      <p class="note">🏅 <b>技能檢定學科題庫</b>：從勞動部技能檢定中心下載的題庫 PDF 可以直接上傳，「工作項目」會當成科目。遊戲是四選一，所以複選題和需要看圖的題目不會匯入；官方沒有難度，星級依題目長短自動分。</p>
+      <div class="field-label">📦 現成練習題庫（按一下就加入全校題庫）</div>
+      <div class="row wrap">${PRESET_BANKS.map((b, i) => `<button class="btn ghost sm" type="button" data-preset="${i}">＋ ${esc2(b.name)}</button>`).join("")}</div>
     </form>
     <div class="panel">
       <h2>📚 全校題庫</h2>
@@ -2148,18 +2282,42 @@
       e.preventDefault();
       const f = new FormData(e.target);
       const file = f.get("file");
-      const text = file && file.size ? await readFile(file) : f.get("paste");
-      if (!String(text || "").trim()) return toast("請上傳檔案或貼上內容", "bad");
-      const { questions, errors } = parseQuestions(text);
-      if (!questions.length) return toast(errors[0] || "沒有可匯入的題目", "bad");
-      busy(e.target.querySelector("button"), async () => {
+      const isPdf = file && file.size && (/\.pdf$/i.test(file.name) || file.type === "application/pdf");
+      const btn = e.target.querySelector("button");
+      busy(btn, async () => {
+        let text;
+        try {
+          text = isPdf ? await pdfToText(file) : file && file.size ? await readFile(file) : f.get("paste");
+        } catch (err) {
+          return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : "檔案讀不出來", "bad");
+        }
+        if (!String(text || "").trim()) return toast(isPdf ? "PDF 裡沒有文字（可能是掃描圖檔）" : "請上傳檔案或貼上內容", "bad");
+        const official = isPdf || looksOfficial(text);
+        const { questions, errors, skipped } = official ? parseOfficialBank(text) : parseQuestions(text);
+        if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? "這份題庫都是複選題或看圖題，沒有可匯入的題目" : "沒有可匯入的題目"), "bad");
         await addBank({ name: f.get("name").trim(), subject: f.get("subject").trim(), questions });
-        if (errors.length) modal("部分題目未匯入", `<p>成功匯入 ${questions.length} 題，以下 ${errors.length} 列有問題：</p><ul class="errs">${errors.map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>`);
+        const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `需要看圖的題目 ${skipped.figure} 題`].filter(Boolean) : [];
+        if (errors.length || skip.length) modal(errors.length ? "部分題目未匯入" : "匯入完成", `<p>成功匯入 ${questions.length} 題${official ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map((s) => `${s}★ ${questions.filter((q) => q.star === s).length}`).join("、")}）` : ""}。</p>
+        ${skip.length ? `<p>遊戲是四選一，略過${skip.join("、")}。</p>` : ""}
+        ${errors.length ? `<p>以下 ${errors.length} 筆有問題：</p><ul class="errs">${errors.slice(0, 200).map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>` : ""}`);
         else toast(`成功匯入 ${questions.length} 題`, "good");
         await teacherBanks(v, u);
       });
     };
     v.onclick = async (e) => {
+      const pi = e.target.closest("[data-preset]")?.dataset.preset;
+      if (pi !== void 0) {
+        const pb = PRESET_BANKS[pi];
+        if (banks.some((b2) => b2.name === pb.name) && !await ask(`全校題庫已經有「${pb.name}」，還要再加入一份嗎？`, { ok: "再加入一份" })) return;
+        return busy(e.target, async () => {
+          const r = await fetch(`samples/banks/${encodeURIComponent(pb.file)}`);
+          if (!r.ok) throw new Error("題庫檔讀取失敗");
+          const { questions } = parseQuestions(await r.text());
+          await addBank({ name: pb.name, subject: pb.subject, questions });
+          toast(`已加入「${pb.name}」${questions.length} 題`, "good");
+          await teacherBanks(v, u);
+        });
+      }
       const vi = e.target.closest("[data-vbank]")?.dataset.vbank;
       const di = e.target.closest("[data-delbank]")?.dataset.delbank;
       if (di !== void 0) {

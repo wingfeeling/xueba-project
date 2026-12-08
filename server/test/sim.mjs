@@ -190,6 +190,22 @@ ok(rec.players.every(p => ['win', 'lose'].includes(p.result)), '雙方勝負已�
 ok(rec.answers.some(a => a.timeout), '超時未作答也有記錄');
 const totalCorrect = rec.answers.filter(a => a.correct).length;
 ok(totalCorrect === v.P[0].correct + v.P[1].correct, `答對題數一致（${totalCorrect} 題）`);
+// 熟練度：每位學生在這個題庫的等級＝依作答順序重算的結果（答對 +1、答錯或時間到 −2，0～5）
+{
+  const ms = rec._mastery || [];
+  ok(ms.length === 2 && ms.every(m => m.key === `${sch}|${m.data.studentNo}|${bank.id}` && m.data.bankId === bank.id), `結束時寫回 2 位學生在這個題庫的熟練度`);
+  let same = true;
+  for (const m of ms) {
+    const exp = {};
+    for (const a of rec.answers.filter(a => a.studentNo === m.data.studentNo)) {
+      const k = a.questionId.split(':')[1], lv = exp[k] || 0;
+      exp[k] = a.correct ? Math.min(5, lv + 1) : Math.max(0, lv - 2);
+    }
+    Object.keys(exp).forEach(k => { if (!exp[k]) delete exp[k]; });
+    if (JSON.stringify(Object.entries(exp).sort()) !== JSON.stringify(Object.entries(m.data.q).sort())) same = false;
+  }
+  ok(same && ms.some(m => Object.keys(m.data.q).length), '熟練度與作答結果一致（答對的題目記下等級，題目編號不含題庫編號）');
+}
 console.log(`\n  📊 本場：${v.turnNo} 回合、${rec.answers.length} 題`);
 console.log(`     房間儲存寫入 ${rec._rows} 筆；D1：開局讀約 4 列，結束時寫入整場紀錄與統計`);
 
