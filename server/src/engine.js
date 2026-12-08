@@ -262,15 +262,17 @@ export function reviewItem(h, qmap) {
   const q = qmap.get(h.qid) || { text: '（題目已刪除）', options: ['', '', '', ''], answer: -1 };
   return {
     pi: h.pi, turnNo: h.turnNo, type: h.type, star: h.star, skill: h.skill, chosen: h.chosen, correct: h.correct, timeout: h.timeout,
-    q: { id: q.id, text: q.text, options: q.options, answer: q.answer, explain: q.explain || '', subject: q.subject || '' },
+    q: { id: q.id, text: q.text, options: q.options, answer: q.answer, explain: q.explain || '', subject: q.subject || '', ...figOf(q) },
   };
 }
 
 /** 給畫面的卡牌：只有題目與選項，沒有答案 */
 export function publicCard(c, qmap) {
   const q = qmap.get(c.qid);
-  return { id: c.id, type: c.type, star: c.star, skill: c.skill || null, q: { text: q.text, options: q.options, subject: q.subject || '' } };
+  return { id: c.id, type: c.type, star: c.star, skill: c.skill || null, q: { text: q.text, options: q.options, subject: q.subject || '', ...figOf(q) } };
 }
+/** 題目的圖（圖的編號；畫面用 /api/img/編號 顯示） */
+const figOf = q => ({ ...(q.img ? { img: q.img } : {}), ...(Array.isArray(q.optImg) ? { optImg: q.optImg } : {}) });
 
 /** 某位玩家看到的畫面狀態（對手手牌只給張數；血量只給百分比、攻防只給等級） */
 export function viewFor(g, qmap, pi, now) {

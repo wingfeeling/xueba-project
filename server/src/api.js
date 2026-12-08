@@ -33,6 +33,9 @@ export async function handleApi(req, env, url, cors) {
   const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...cors } });
   const store = new Store(env);
   try {
+    // 題目的圖：不用登入（<img> 帶不了登入憑證），網址是圖的 SHA-256，猜不到也不會變
+    const img = /^\/api\/img\/([0-9a-f]{64})$/.exec(url.pathname);
+    if (img && (req.method === 'GET' || req.method === 'HEAD')) return await serveImage(img[1], env, store, url, cors);
     let body = {};
     if (req.method !== 'GET' && req.method !== 'DELETE') {
       const raw = await req.text();
@@ -52,7 +55,7 @@ export async function handleApi(req, env, url, cors) {
     if (me.mustChange && !['GET me', 'POST me/password', 'POST me/google', 'POST auth/logout'].includes(`${req.method} ${parts.join('/')}`)) {
       deny('請先設定自己的密碼');
     }
-    const out = await route(req.method, parts, url.searchParams, body, me, env, store, token);
+    const out = await route(req.method, parts, url.searchParams, body, me, env, store, token, url);
     return json({ ...out, _usage: { reads: store.reads, writes: store.writes } });
   } catch (e) {
     if (e instanceof HttpError) return json({ error: e.message }, e.status);
@@ -216,8 +219,8 @@ async function createStaffAccount(store, env, { schoolId, role, username, name, 
 }
 
 // ── 需要登入的功能 ─────────────────────────────────────────────
-async function route(method, [a, b, c, d], q, body, me, env, store, token) {
-  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass']);
+async function route(method, [a, b, c, d], q, body, me, env, store, token, url) {
+  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass', 'images', 'missing', 'copy']);
   const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
   const sid = me.schoolId;
   switch (M) {
@@ -503,6 +506,95 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token) {
       return { ok: true, count: questions.length };
     }
 
+    case 'PUT banks/:/questions/:': {   // 換題目或選項的圖（img：題目的圖；optImg：A～D 的圖；空字串代表拿掉）
+      staffOnly(me);
+      const [meta, sec] = await Promise.all([store.get(`banks/${b}`), store.get(`bankSecrets/${b}`)]);
+      if (!sameSchool(me, meta) || !sec) notFound('找不到這個題庫');
+      if (!canEdit(me, meta)) deny('只能修改自己建立的題庫');
+      const i = sec.questions.findIndex(x => x.id === d);
+      if (i < 0) notFound('找不到這一題');
+      const old = sec.questions[i];
+      const next = cleanQuestions([{ ...old, img: body.img !== undefined ? body.img : old.img, optImg: body.optImg !== undefined ? body.optImg : old.optImg }])[0];
+      if (!next) bad('每個選項要有文字或圖');
+      for (const h of [next.img, ...(next.optImg || [])].filter(Boolean)) {
+        if (h !== old.img && !(old.optImg || []).includes(h) && !(await imageExists(store, env, url, h))) bad('圖還沒上傳完成，請再試一次');
+      }
+      const questions = sec.questions.slice(); questions[i] = next;
+      await store.batch([{ path: `bankSecrets/${b}`, data: { questions }, merge: true }, { path: `banks/${b}`, data: countOf(questions), merge: true }]);
+      return { question: next };
+    }
+
+    // ── 題目的圖（老師、註冊組上傳；存在資料庫，用 SHA-256 當編號，同一張圖只存一份）──
+    case 'POST images/missing': {   // 先問哪些圖還沒存，沒存的才上傳（省流量和寫入額度）
+      staffOnly(me);
+      const hs = [...new Set((Array.isArray(body.hashes) ? body.hashes : []).map(String).filter(h => HASH.test(h)))].slice(0, 2000);
+      const got = await store.getMany('images', hs);
+      return { missing: hs.filter(h => !got.has(h)) };
+    }
+    case 'POST images': {
+      staffOnly(me);
+      const list = Array.isArray(body.images) ? body.images.slice(0, 200) : [];
+      if (!list.length) bad('沒有圖');
+      const hashes = [], ops = [];
+      for (const x of list) {
+        const im = await checkImage(x && x.b64);
+        hashes.push(im.hash);
+        if (!ops.some(o => o.path === `images/${im.hash}`)) ops.push({ path: `images/${im.hash}`, data: { type: im.type, b64: im.b64, size: im.size, schoolId: sid, at: Date.now() } });
+      }
+      const got = await store.getMany('images', ops.map(o => o.path.slice(7)));
+      const todo = ops.filter(o => !got.has(o.path.slice(7)));
+      if (todo.length) await store.batch(todo);
+      return { hashes };
+    }
+
+    // ── 現成練習題庫：各校老師把自己的題庫分享出來，每間學校都能加入一份到自己的題庫 ──
+    case 'GET library': {
+      libraryReader(me);
+      const rows = await store.query('library', [], 2000);
+      return { library: rows.map(libOut).sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0)) };
+    }
+    case 'GET library/:': {
+      libraryReader(me);
+      const [meta, sec] = await Promise.all([store.get(`library/${b}`), store.get(`librarySecrets/${b}`)]);
+      if (!meta || !sec) notFound('找不到這個現成題庫（可能已經取消分享）');
+      return { bank: { ...libOut({ id: b, ...meta }), questions: sec.questions || [] } };
+    }
+    case 'POST library': {   // 分享自己學校的題庫（同一個題庫再分享一次 = 更新成最新的題目）
+      staffOnly(me);
+      const bid = str(body.bankId, 60);
+      const [meta, sec, school] = await Promise.all([store.get(`banks/${bid}`), store.get(`bankSecrets/${bid}`), store.get(`schools/${sid}`)]);
+      if (!sameSchool(me, meta) || !sec) notFound('找不到這個題庫');
+      if (!canEdit(me, meta)) deny('只能分享自己建立的題庫');
+      const questions = cleanQuestions(sec.questions);
+      if (!questions.length) bad('這個題庫沒有題目');
+      const old = (await store.query('library', [['srcBankId', '==', bid]], 5)).find(x => x.schoolId === sid);
+      const id = old ? old.id : newId('lib');
+      const lib = {
+        name: str(body.name, 60) || meta.name, subject: str(body.subject, 20) || meta.subject || '', note: str(body.note, 200),
+        schoolId: sid, schoolName: school?.name || sid, ownerId: me.uid, ownerName: me.name, srcBankId: bid,
+        createdAt: old?.createdAt || Date.now(), updatedAt: Date.now(), ...countOf(questions),
+      };
+      await store.batch([{ path: `librarySecrets/${id}`, data: { questions } }, { path: `library/${id}`, data: lib }]);
+      return { item: libOut({ id, ...lib }), updated: !!old };
+    }
+    case 'DELETE library/:': {
+      const meta = await store.get(`library/${b}`);
+      if (!meta) notFound('找不到這個現成題庫');
+      if (me.role !== 'super' && !(sameSchool(me, meta) && canEdit(me, meta))) deny('只能取消自己分享的題庫');
+      await store.batch([{ path: `library/${b}`, delete: true }, { path: `librarySecrets/${b}`, delete: true }]);
+      return { ok: true };
+    }
+    case 'POST library/:/copy': {   // 把現成題庫加入自己學校的題庫（複製一份，之後各改各的）
+      staffOnly(me);
+      const [meta, sec] = await Promise.all([store.get(`library/${b}`), store.get(`librarySecrets/${b}`)]);
+      if (!meta || !sec) notFound('找不到這個現成題庫（可能已經取消分享）');
+      const questions = cleanQuestions(sec.questions);
+      const id = newId('bank');
+      const bank = { schoolId: sid, name: str(body.name, 60) || meta.name, subject: meta.subject || '', ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), fromLibrary: b, ...countOf(questions) };
+      await store.batch([{ path: `bankSecrets/${id}`, data: { schoolId: sid, ownerId: me.uid, questions } }, { path: `banks/${id}`, data: bank }]);
+      return { bank: bankOut({ id, ...bank }) };
+    }
+
     // ── 成績（註冊組匯入；老師可查）──
     case 'GET grades': {
       staffOnly(me);
@@ -722,18 +814,78 @@ function cleanScores(r) {
   return out;
 }
 
+// 題目可以有圖：img 是題目的圖、optImg 是 A～D 選項的圖（都是圖的 SHA-256；沒有圖就不存這個欄位）
+// 選項有圖時，文字可以空白
+const HASH = /^[0-9a-f]{64}$/;
+const hashOf = v => (typeof v === 'string' && HASH.test(v) ? v : '');
 function cleanQuestions(arr) {
   if (!Array.isArray(arr)) return [];
-  return arr.slice(0, 3000).map(x => ({
-    id: str(x.id, 40) || newId('q'), text: str(x.text, 500),
-    options: [0, 1, 2, 3].map(i => str(x.options?.[i], 200)),
-    answer: Number(x.answer), star: Number(x.star), subject: str(x.subject, 20), explain: str(x.explain, 500),
-  })).filter(x => x.text && [0, 1, 2, 3].includes(x.answer) && x.star >= 1 && x.star <= 5 && Number.isInteger(x.star));
+  return arr.slice(0, 3000).map(x => {
+    const q = {
+      id: str(x.id, 40) || newId('q'), text: str(x.text, 500),
+      options: [0, 1, 2, 3].map(i => str(x.options?.[i], 200)),
+      answer: Number(x.answer), star: Number(x.star), subject: str(x.subject, 20), explain: str(x.explain, 500),
+    };
+    const img = hashOf(x.img), optImg = [0, 1, 2, 3].map(i => hashOf(Array.isArray(x.optImg) ? x.optImg[i] : ''));
+    if (img) q.img = img;
+    if (optImg.some(Boolean)) q.optImg = optImg;
+    return q;
+  }).filter(x => x.text && [0, 1, 2, 3].includes(x.answer) && x.star >= 1 && x.star <= 5 && Number.isInteger(x.star)
+    && (!x.optImg || x.options.every((o, i) => o || x.optImg[i])));
 }
 function countOf(questions) {
   const stars = [0, 0, 0, 0, 0]; questions.forEach(x => stars[x.star - 1]++);
-  return { count: questions.length, stars };
+  return { count: questions.length, stars, figs: questions.filter(x => x.img || x.optImg).length };
 }
+
+// ── 圖 ──
+/** base64 → 位元組（新版執行環境有內建的快速版本，省 CPU 時間） */
+const fromB64 = b64 => {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(b64);
+  const bin = atob(b64), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+};
+const IMG_MAX = 600_000;   // 一張圖最大 600KB（題目的線條圖通常 5～50KB）
+function sniff(u) {
+  if (u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4e && u[3] === 0x47) return 'image/png';
+  if (u[0] === 0xff && u[1] === 0xd8 && u[2] === 0xff) return 'image/jpeg';
+  if (u[0] === 0x47 && u[1] === 0x49 && u[2] === 0x46) return 'image/gif';
+  if (u[0] === 0x52 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x46 && u[8] === 0x57 && u[9] === 0x45 && u[10] === 0x42 && u[11] === 0x50) return 'image/webp';
+  return '';
+}
+async function checkImage(b64) {
+  let u;
+  try { u = fromB64(String(b64 || '').replace(/\s/g, '')); }
+  catch { bad('圖的資料格式錯誤'); }
+  if (!u.length) bad('圖是空的');
+  if (u.length > IMG_MAX) bad(`有一張圖太大（${Math.round(u.length / 1024)}KB），請縮小到 ${IMG_MAX / 1000}KB 以下`);
+  const type = sniff(u);
+  if (!type) bad('只能用 PNG、JPG、GIF、WebP 的圖');
+  const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', u))].map(x => x.toString(16).padStart(2, '0')).join('');
+  return { hash, type, size: u.length, b64: String(b64).replace(/\s/g, '') };
+}
+/** 網站內建的現成題庫，圖是網站裡的檔案（samples/banks/img/雜湊.png），不在資料庫 */
+const assetImage = (env, url, h) => env.ASSETS && url ? env.ASSETS.fetch(new Request(new URL(`/samples/banks/img/${h}.png`, url))) : null;
+async function imageExists(store, env, url, h) {
+  if (await store.get(`images/${h}`)) return true;
+  const r = await assetImage(env, url, h);
+  return !!(r && r.ok);
+}
+async function serveImage(h, env, store, url, cors) {
+  const headers = { 'cache-control': 'public, max-age=31536000, immutable', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'", ...cors };
+  const im = await store.get(`images/${h}`);
+  if (im) {
+    return new Response(fromB64(im.b64), { headers: { ...headers, 'content-type': im.type } });
+  }
+  const r = await assetImage(env, url, h);
+  if (r && r.ok) return new Response(r.body, { headers: { ...headers, 'content-type': 'image/png' } });
+  return new Response('not found', { status: 404, headers: { 'cache-control': 'no-store', ...cors } });
+}
+
+// ── 現成練習題庫 ──
+const libraryReader = me => { if (!['teacher', 'admin', 'super'].includes(me.role)) deny('只有老師或註冊組可以使用'); };
+const libOut = x => ({ id: x.id, name: x.name, subject: x.subject || '', note: x.note || '', schoolId: x.schoolId, schoolName: x.schoolName || '', ownerId: x.ownerId, ownerName: x.ownerName || '', srcBankId: x.srcBankId || '', count: x.count || 0, stars: x.stars || [0, 0, 0, 0, 0], figs: x.figs || 0, createdAt: x.createdAt || 0, updatedAt: x.updatedAt || 0 });
 const bankIdsOf = r => (Array.isArray(r.bankIds) && r.bankIds.length ? r.bankIds : r.bankId ? [r.bankId] : []);
 const roomOut = r => ({
   id: r.id, code: r.code || r.id, name: r.name, bankIds: bankIdsOf(r), bankName: (r.bankNames || [r.bankName || '']).filter(Boolean).join('、'),
@@ -741,7 +893,7 @@ const roomOut = r => ({
 });
 export const roomForBattle = (code, r) => ({ id: code, code, name: r.name, schoolId: r.schoolId, bankIds: bankIdsOf(r) });
 export const playerOf = me => ({ uid: me.uid, studentNo: me.studentNo, name: me.name, display: me.display, photo: me.photo || '', className: me.className, schoolId: me.schoolId });
-const bankOut = b => ({ id: b.id, name: b.name, subject: b.subject || '', ownerId: b.ownerId, ownerName: b.ownerName || '', count: b.count || 0, stars: b.stars || [0, 0, 0, 0, 0], createdAt: b.createdAt || 0 });
+const bankOut = b => ({ id: b.id, name: b.name, subject: b.subject || '', ownerId: b.ownerId, ownerName: b.ownerName || '', count: b.count || 0, stars: b.stars || [0, 0, 0, 0, 0], figs: b.figs || 0, createdAt: b.createdAt || 0 });
 /** 老師、註冊組看到的成績：原始分數＋等級＋內部數值 */
 function gradeOut(g, s) {
   const st = statsOf(g, s), lv = levelsOf(g, s), a = averagesOf(g, s);

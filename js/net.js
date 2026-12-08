@@ -18,6 +18,8 @@ export const token = {
 };
 
 const baseUrl = () => (CONFIG.serverUrl === 'same-origin' ? location.origin : CONFIG.serverUrl).replace(/\/$/, '');
+/** 題目的圖的網址（h 是圖的 SHA-256） */
+export const imgUrl = h => `${baseUrl()}/api/img/${h}`;
 
 /** 呼叫資料 API；失敗時丟出含中文說明的錯誤（err.status 是 HTTP 狀態碼） */
 export async function api(method, path, body) {

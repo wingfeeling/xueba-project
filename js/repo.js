@@ -72,6 +72,44 @@ export async function getBank(id) { return (await api('GET', 'banks/' + enc(id))
 export async function addBank({ name, subject, questions }) { return (await api('POST', 'banks', { name, subject, questions })).bank; }
 export const deleteBank = id => api('DELETE', 'banks/' + enc(id));
 export const deleteQuestion = (bankId, qid) => api('DELETE', `banks/${enc(bankId)}/questions/${enc(qid)}`);
+/** 換某一題的圖：{ img, optImg }（圖的編號；空字串代表拿掉） */
+export async function setQuestionImages(bankId, qid, figs) { return (await api('PUT', `banks/${enc(bankId)}/questions/${enc(qid)}`, figs)).question; }
+
+// ── 題目的圖 ──
+const hex = buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, '0')).join('');
+const bytesOf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+/**
+ * 上傳圖：list = [{ b64 }]，回傳一樣順序的圖編號（SHA-256）。
+ * 伺服器已經有的圖不再上傳；一次送約 1MB，太多就分好幾次。onProgress(已完成, 全部)
+ */
+export async function uploadImages(list, onProgress = () => { }) {
+  const hashes = await Promise.all(list.map(async x => hex(await crypto.subtle.digest('SHA-256', bytesOf(x.b64)))));
+  const uniq = [...new Map(hashes.map((h, i) => [h, list[i]])).entries()];
+  const missing = new Set();
+  for (let i = 0; i < uniq.length; i += 1000) (await api('POST', 'images/missing', { hashes: uniq.slice(i, i + 1000).map(x => x[0]) })).missing.forEach(h => missing.add(h));
+  const todo = uniq.filter(([h]) => missing.has(h));
+  let batch = [], size = 0, done = 0;
+  const send = async () => {
+    if (!batch.length) return;
+    const r = await api('POST', 'images', { images: batch.map(([, x]) => ({ b64: x.b64 })) });
+    if (r.hashes.some((h, k) => h !== batch[k][0])) throw new Error('圖上傳後檢查不一致，請再試一次');
+    done += batch.length; onProgress(done, todo.length);
+    batch = []; size = 0;
+  };
+  for (const it of todo) {
+    if (size + it[1].b64.length > 900_000) await send();   // 一次約 1MB，伺服器處理時間不會超過免費方案的限制
+    batch.push(it); size += it[1].b64.length;
+  }
+  await send();
+  return hashes;
+}
+
+// ── 現成練習題庫（各校分享）──
+export async function listLibrary() { return (await api('GET', 'library')).library; }
+export async function getLibrary(id) { return (await api('GET', 'library/' + enc(id))).bank; }
+export const shareBank = ({ bankId, name, note }) => api('POST', 'library', { bankId, name, note });
+export const unshareLibrary = id => api('DELETE', 'library/' + enc(id));
+export async function copyLibrary(id, name) { return (await api('POST', `library/${enc(id)}/copy`, { name })).bank; }
 
 // ── 成績（註冊組）──
 export async function classes() { return (await settings(true)).classes || []; }

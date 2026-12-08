@@ -3,15 +3,16 @@
 // 對戰的規則與判分都在伺服器；畫面元件與特效在 battle-ui.js
 // ─────────────────────────────────────────────────────────────
 import { esc } from './data.js';
-import { SKILLS, cardHTML } from './battle-ui.js';
+import { SKILLS, cardHTML, figHTML, optBodyHTML } from './battle-ui.js';
 
-export { TYPE, SKILLS, cardHTML, avatarHTML, excerpt } from './battle-ui.js';
+export { TYPE, SKILLS, cardHTML, avatarHTML, excerpt, figHTML, optBodyHTML } from './battle-ui.js';
 
 /** 題目視窗：答對會發生什麼只用文字描述，不顯示數值 */
 export function questionHTML(c, p) {
   const eff = c.type === 'atk' ? `答對：發動 ${c.star}★ 攻擊${p?.cur?.atkBuff ? '（強化中）' : ''}，星級越高威力越大`
     : c.type === 'def' ? `答對：架起 ${c.star}★ 防禦，減少對手下一次攻擊的傷害`
       : `答對：${SKILLS[c.skill].desc(c.star)}`;
+  const oi = c.q.optImg || [];
   return `
     <div class="qmodal t-${c.type}">
       <div class="q-card">${cardHTML(c, { big: true })}
@@ -20,7 +21,8 @@ export function questionHTML(c, p) {
       <div class="q-body">
         <div class="q-meta"><span class="chip">${esc(c.q.subject || '題目')}</span><span class="chip star">${'★'.repeat(c.star)}</span><span class="q-timer"></span></div>
         <div class="q-text">${esc(c.q.text)}</div>
-        <div class="q-opts">${c.q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${'ABCD'[k]}</b><span>${esc(o)}</span></button>`).join('')}</div>
+        ${c.q.img ? `<div class="q-fig">${figHTML(c.q.img)}<small>點圖可以放大</small></div>` : ''}
+        <div class="q-opts${oi.some(Boolean) ? ' pics' : ''}">${c.q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${'ABCD'[k]}</b><span class="ob">${optBodyHTML(o, oi[k])}</span>${oi[k] ? `<i class="zoom" data-zoom="${esc(oi[k])}" title="放大">🔍</i>` : ''}</button>`).join('')}</div>
         <div class="q-explain"></div>
         <button class="btn ghost sm q-cancel">先不出這張</button>
       </div>

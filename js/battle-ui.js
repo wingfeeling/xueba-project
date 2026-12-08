@@ -4,6 +4,7 @@
 // 學生的畫面只顯示等級與血條，不顯示血量、攻擊力、防禦力、傷害的數字
 // ─────────────────────────────────────────────────────────────
 import { esc } from './data.js';
+import { imgUrl } from './net.js';
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const rand = n => Math.floor(Math.random() * n);
@@ -27,6 +28,30 @@ export function excerpt(t, n = 26) {
   return t.length > n ? t.slice(0, n) + '…' : t;
 }
 
+// ── 題目的圖 ──
+/** 一張圖；zoom=true 時點一下放大 */
+export function figHTML(h, cls = '', zoom = true) {
+  return h ? `<img class="fig ${cls}" src="${esc(imgUrl(h))}" alt="圖" loading="lazy" decoding="async"${zoom ? ` data-zoom="${esc(h)}"` : ''}>` : '';
+}
+/** 選項內容：有圖先放圖，再放文字 */
+export function optBodyHTML(text, h, zoom = false) {
+  return `${h ? figHTML(h, 'opt-fig', zoom) : ''}${text ? `<span class="ot">${esc(text)}</span>` : ''}`;
+}
+const hasFig = q => !!(q && (q.img || (q.optImg || []).some(Boolean)));
+/** 放大看圖（點任何有 data-zoom 的東西；選項按鈕裡的圖要點右上角的 🔍，避免和作答搞混） */
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', e => {
+    const z = e.target.closest?.('[data-zoom]');
+    if (!z) return;
+    e.preventDefault(); e.stopPropagation();
+    const box = document.createElement('div');
+    box.className = 'fig-zoom';
+    box.innerHTML = `<img src="${esc(imgUrl(z.dataset.zoom))}" alt="放大的圖"><span>點一下關閉</span>`;
+    box.onclick = ev => { ev.stopPropagation(); box.remove(); };
+    document.body.appendChild(box);
+  }, true);
+}
+
 export function cardHTML(c, { idx = '', disabled = false, big = false } = {}) {
   const stars = '★'.repeat(c.star) + '<i>' + '★'.repeat(5 - c.star) + '</i>';
   const foot = c.type === 'atk' ? `⚔ 攻擊 ${c.star}★`
@@ -36,7 +61,7 @@ export function cardHTML(c, { idx = '', disabled = false, big = false } = {}) {
     <span class="c-type">${TYPE[c.type].ch}</span>
     <span class="c-star">${stars}</span>
     <span class="c-glyph">${c.type === 'atk' ? '⚔' : c.type === 'def' ? '🛡' : SKILLS[c.skill].icon}</span>
-    <span class="c-text">${esc(excerpt(c.q.text, big ? 60 : 26))}</span>
+    <span class="c-text">${hasFig(c.q) ? '🖼 ' : ''}${esc(excerpt(c.q.text, big ? 60 : 26))}</span>
     <span class="c-foot">${foot}</span>
   </button>`;
 }
@@ -147,7 +172,8 @@ export function reviewItemHTML(h, n, chooser = '你選') {
   return `<li class="rv-item ${h.timeout ? 'rv-to' : ok ? 'rv-ok' : 'rv-ng'}">
     <div class="rv-head"><span class="rv-n">${n}</span><span class="rv-kind t-${h.type}">${TYPE[h.type].ch}</span><span class="rv-meta">${kind}・${'★'.repeat(h.star)}・第 ${h.turnNo} 回合</span>${status}</div>
     <div class="rv-q">${esc(q.text)}</div>
-    <ul class="rv-opts">${q.options.map((o, k) => `<li class="${k === q.answer ? 'right' : ''}${k === h.chosen && k !== q.answer ? ' wrong' : ''}"><b>${'ABCD'[k]}</b><span>${esc(o)}</span>${k === q.answer ? '<em>正確答案</em>' : ''}${k === h.chosen ? `<em class="mine">${chooser}</em>` : ''}</li>`).join('')}</ul>
+    ${q.img ? `<div class="rv-fig">${figHTML(q.img)}</div>` : ''}
+    <ul class="rv-opts">${q.options.map((o, k) => `<li class="${k === q.answer ? 'right' : ''}${k === h.chosen && k !== q.answer ? ' wrong' : ''}"><b>${'ABCD'[k]}</b><span class="ob">${optBodyHTML(o, (q.optImg || [])[k], true)}</span>${k === q.answer ? '<em>正確答案</em>' : ''}${k === h.chosen ? `<em class="mine">${chooser}</em>` : ''}</li>`).join('')}</ul>
     ${q.explain ? `<div class="rv-ex">💡 ${esc(q.explain)}</div>` : ''}
   </li>`;
 }

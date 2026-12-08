@@ -94,8 +94,261 @@
     };
   }
 
+  // ../js/official.js
+  var uid = (p = "id") => p + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  function looksOfficial(text) {
+    const t = String(text || "");
+    return /[①②③④]/.test(t) && /\d{1,4}\s*[.．、]\s*[（(]\s*[1-4]{1,4}\s*[)）]/.test(t);
+  }
+  var NOISE = [
+    /^\s*\d{5}\s*\S.*(共同科目|甲級|乙級|丙級|單一級|不分級)\s*$/,
+    // 職類表頭，例如「90006 職業安全衛生共同科目 不分級」
+    /^\s*第\s*\d+\s*頁/,
+    /^\s*[-–—]?\s*\d+\s*[-–—]?\s*$/,
+    /^\s*\d+\s*\/\s*\d+\s*$/,
+    /^\s*(單選題|複選題|選擇題)\s*[:：]?\s*$/,
+    // 學科測試試題的頁首、頁尾，例如「在校生工業類丙級專案技能檢定」「115 建築製圖應用─手繪圖 丙 1-3(序001)」
+    /^\s*\S*技能檢定\s*$/,
+    /^\s*\d{2,3}\s*\S.*[甲乙丙]\s*\d+\s*-\s*\d+\s*[（(]\s*序[\d\s]+[)）]\s*$/,
+    /技能檢定學科測試試題\s*$/
+  ];
+  var CJK = "[\\u2e80-\\u9fff\\uff00-\\uffef①②③④。，、；：？！（）「」]";
+  var joinCJK = (s) => s.replace(new RegExp(`(${CJK})\\s+(?=${CJK})`, "g"), "$1").replace(/\s+/g, " ").trim();
+  var TOK = /\u0002(\d+)\u0002/g;
+  var noTok = (s) => s.replace(TOK, " ");
+  var FIG_WORDS = /(如|下|右|左|上|附)\s*圖|圖\s*示\s*為/;
+  var RADICAL = { "⺠": "民", "⻑": "長", "⻄": "西", "⻘": "青", "⻝": "食", "⺟": "母", "⻆": "角", "⻤": "鬼", "⻣": "骨", "⻨": "麥", "⻩": "黃", "⻭": "齒", "⻯": "龍", "⻜": "飛", "⻢": "馬", "⻰": "龍", "⺩": "王", "⺮": "竹", "⺶": "羊", "⻌": "辶", "⻍": "辶" };
+  function parseOfficialBank(text) {
+    const lines = String(text || "").replace(/[\u2e80-\u2fdf]/g, (c) => RADICAL[c] || c.normalize("NFKC")).replace(/\r/g, "").split("\n");
+    const parts = [];
+    for (const line of lines) {
+      if (NOISE.some((r) => r.test(noTok(line)))) continue;
+      const m2 = line.match(/工作項目\s*(\d+)\s*[:：]\s*(.*)$/);
+      if (m2) {
+        const before = line.slice(0, m2.index);
+        if (before.trim() && !NOISE.some((r) => r.test(before))) parts.push(before);
+        parts.push(`${m2[2].trim()}`);
+        continue;
+      }
+      parts.push(line);
+    }
+    const all = parts.join("\n");
+    const re = /(^|[\s。．？?！!）)\u0001\u0002])(\d{1,4})\s*[.．、]\s*[（(]\s*([1-4]{1,4})\s*[)）]/g;
+    const anchors = [];
+    let m, prev = 0;
+    while (m = re.exec(all)) {
+      const n = +m[2];
+      if (n !== prev + 1 && n !== 1) continue;
+      anchors.push({ n, ans: m[3], start: m.index + m[1].length, body: m.index + m[0].length });
+      prev = n;
+    }
+    const subjectAt = (pos) => {
+      const i = all.lastIndexOf("", pos - 1);
+      if (i < 0) return "";
+      const j = all.lastIndexOf("", i - 1);
+      return j < 0 ? "" : all.slice(j + 1, i);
+    };
+    const questions = [], errors = [], skipped = { multi: 0, figure: 0, bad: 0 };
+    anchors.forEach((a, k) => {
+      const end = k + 1 < anchors.length ? anchors[k + 1].start : all.length;
+      const raw2 = all.slice(a.body, end).replace(/\u0001[^\u0001]*\u0001/g, " ");
+      const subject = joinCJK(subjectAt(a.start)).slice(0, 20);
+      const where = `${subject ? subject + " " : ""}第 ${a.n} 題`;
+      if (a.ans.length > 1) {
+        skipped.multi++;
+        return;
+      }
+      const pos = ["①", "②", "③", "④"].map((s) => raw2.indexOf(s));
+      if (pos.some((p) => p < 0) || pos.some((p, i) => i && p < pos[i - 1])) {
+        skipped.bad++;
+        errors.push(`${where}：找不到四個選項 ①～④`);
+        return;
+      }
+      const fig = { stem: [], opts: [[], [], [], []] }, tail = [];
+      for (const t of raw2.matchAll(TOK)) {
+        const n = +t[1], at = t.index;
+        if (at < pos[0]) {
+          fig.stem.push(n);
+          continue;
+        }
+        const i = pos.filter((p) => p <= at).length - 1;
+        const before = noTok(raw2.slice(pos[i] + 1, at));
+        if (i === 3 && /[。．]\s*$/.test(before)) fig.stem.push(n);
+        else if (i === 3 && before.trim()) tail.push(n);
+        else fig.opts[i].push(n);
+      }
+      if (tail.length) {
+        if (fig.opts.slice(0, 3).some((o) => o.length)) fig.opts[3].push(...tail);
+        else fig.stem.push(...tail);
+      }
+      const qtext = joinCJK(noTok(raw2.slice(0, pos[0])));
+      const options = pos.map((p, i) => joinCJK(noTok(raw2.slice(p + 1, i < 3 ? pos[i + 1] : void 0))).replace(/[。．\s]+$/, ""));
+      if (!qtext) {
+        skipped.bad++;
+        errors.push(`${where}：題目空白`);
+        return;
+      }
+      const hasFig2 = fig.stem.length || fig.opts.some((o) => o.length);
+      const optsOk = options.every((o, i) => o || fig.opts[i].length);
+      if (!optsOk || !hasFig2 && FIG_WORDS.test(qtext)) {
+        skipped.figure++;
+        return;
+      }
+      const q = { id: uid("q"), text: qtext.slice(0, 500), options: options.map((o) => o.slice(0, 200)), answer: +a.ans - 1, star: 0, subject, explain: "" };
+      if (hasFig2) q.fig = fig;
+      questions.push(q);
+    });
+    const order = questions.map((q, i) => [i, (q.text + q.options.join("")).length + (q.fig ? q.fig.opts.filter((o) => o.length).length * 10 : 0)]).sort((x, y) => x[1] - y[1]);
+    const cut = [0.25, 0.5, 0.7, 0.88];
+    order.forEach(([i], r) => {
+      const p = order.length > 1 ? r / order.length : 0;
+      questions[i].star = 1 + cut.filter((c) => p >= c).length;
+    });
+    if (!anchors.length) errors.push("找不到「1. (3) 題目①…②…③…④…」格式的題目");
+    return { questions, errors, skipped, figures: questions.filter((q) => q.fig).length };
+  }
+  var PDFJS = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+  var pdfjsP = null;
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    return pdfjsP || (pdfjsP = new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = PDFJS + "pdf.min.js";
+      s.onload = () => {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.js";
+        res(window.pdfjsLib);
+      };
+      s.onerror = () => {
+        pdfjsP = null;
+        rej(new Error("PDF 讀取工具載入失敗，請檢查網路後再試"));
+      };
+      document.head.appendChild(s);
+    }));
+  }
+  var mul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+  var apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  async function pageImages(lib, page2, vp) {
+    const O = lib.OPS, ops = await page2.getOperatorList();
+    const PAINT = new Set([O.paintImageXObject, O.paintInlineImageXObject, O.paintImageMaskXObject, O.paintJpegXObject, O.paintImageXObjectRepeat, O.paintImageMaskXObjectRepeat].filter((x) => x !== void 0));
+    const out = [], stack = [];
+    let ctm = [1, 0, 0, 1, 0, 0];
+    const area = vp.width * vp.height;
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      const fn = ops.fnArray[i], args = ops.argsArray[i];
+      if (fn === O.save) stack.push(ctm);
+      else if (fn === O.restore) ctm = stack.pop() || ctm;
+      else if (fn === O.transform) ctm = mul(ctm, args);
+      else if (fn === O.paintFormXObjectBegin) {
+        stack.push(ctm);
+        if (Array.isArray(args[0]) && args[0].length === 6) ctm = mul(ctm, args[0]);
+      } else if (fn === O.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+      else if (PAINT.has(fn)) {
+        const pts = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => vp.convertToViewportPoint(...apply(ctm, x, y)));
+        const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+        const r = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+        const w = r[2] - r[0], h = r[3] - r[1];
+        if (w < 4 || h < 4 || w * h > area * 0.6) continue;
+        out.push(r);
+      }
+    }
+    return out;
+  }
+  async function pdfExtract(file, { images = true } = {}) {
+    const lib = await loadPdfJs();
+    const pdf = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    const out = [], imgs = [];
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page2 = await pdf.getPage(p);
+      const vp = page2.getViewport({ scale: 1 });
+      const items = [];
+      for (const it of (await page2.getTextContent()).items) {
+        if (!it.str || !it.str.trim()) continue;
+        const t = it.transform, h = Math.hypot(t[2], t[3]) || it.height || 10;
+        const [x, y] = vp.convertToViewportPoint(t[4], t[5]);
+        items.push({ x, top: y - h, bot: y + h * 0.15, s: it.str });
+      }
+      if (images) for (const r of await pageImages(lib, page2, vp)) {
+        items.push({ x: r[0], top: r[1], bot: r[3], img: imgs.length });
+        imgs.push({ page: p, r });
+      }
+      items.sort((a, b) => a.top - b.top || a.x - b.x);
+      const lines = [];
+      for (const it of items) {
+        const ov = (L2) => Math.min(L2.bot, it.bot) - Math.max(L2.top, it.top);
+        const L = lines.slice(-6).find((L2) => ov(L2) >= 0.5 * Math.min(L2.bot - L2.top, it.bot - it.top));
+        if (!L) {
+          lines.push({ top: it.top, bot: it.bot, txt: it.img === void 0, items: [it] });
+          continue;
+        }
+        L.items.push(it);
+        if (it.img === void 0) {
+          if (L.txt) {
+            L.top = Math.min(L.top, it.top);
+            L.bot = Math.max(L.bot, it.bot);
+          } else Object.assign(L, { top: it.top, bot: it.bot, txt: true });
+        }
+      }
+      lines.sort((a, b) => a.top - b.top);
+      for (const L of lines) out.push(L.items.sort((a, b) => a.x - b.x).map((it) => it.img === void 0 ? it.s : ` ${it.img} `).join(""));
+    }
+    return { text: out.join("\n"), images: imgs, pdf };
+  }
+  var toB64 = (buf) => {
+    let s = "";
+    const u = new Uint8Array(buf);
+    for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768));
+    return btoa(s);
+  };
+  var blobOf = (c, type, q) => new Promise((res) => c.toBlob(res, type, q));
+  async function cropImages(ex, groups, { maxSide = 1e3, onProgress = () => {
+  } } = {}) {
+    const res = new Array(groups.length).fill(null);
+    const byPage = /* @__PURE__ */ new Map();
+    groups.forEach((g, k) => {
+      const page2 = ex.images[g[0]].page;
+      const rs = g.map((i) => ex.images[i]).filter((x) => x.page === page2).map((x) => x.r);
+      const r = [Math.min(...rs.map((x) => x[0])), Math.min(...rs.map((x) => x[1])), Math.max(...rs.map((x) => x[2])), Math.max(...rs.map((x) => x[3]))];
+      if (!byPage.has(page2)) byPage.set(page2, []);
+      byPage.get(page2).push({ k, r });
+    });
+    let done = 0;
+    for (const [p, list] of byPage) {
+      const page2 = await ex.pdf.getPage(p);
+      const base = page2.getViewport({ scale: 1 });
+      const S = Math.min(4, 5e3 / Math.max(base.width, base.height));
+      const vp = page2.getViewport({ scale: S });
+      const cv = document.createElement("canvas");
+      cv.width = Math.ceil(vp.width);
+      cv.height = Math.ceil(vp.height);
+      const ctx = cv.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      await page2.render({ canvasContext: ctx, viewport: vp }).promise;
+      for (const { k, r } of list) {
+        const pad = 0;
+        const x = Math.max(0, Math.floor((r[0] - pad) * S)), y = Math.max(0, Math.floor((r[1] - pad) * S));
+        const w = Math.min(cv.width - x, Math.ceil((r[2] - r[0] + pad * 2) * S)), h = Math.min(cv.height - y, Math.ceil((r[3] - r[1] + pad * 2) * S));
+        const f = Math.min(1, maxSide / Math.max(w, h));
+        const out = document.createElement("canvas");
+        out.width = Math.max(1, Math.round(w * f));
+        out.height = Math.max(1, Math.round(h * f));
+        const oc = out.getContext("2d");
+        oc.fillStyle = "#fff";
+        oc.fillRect(0, 0, out.width, out.height);
+        oc.imageSmoothingQuality = "high";
+        oc.drawImage(cv, x, y, w, h, 0, 0, out.width, out.height);
+        let blob = await blobOf(out, "image/png");
+        if (blob.size > 3e5) blob = await blobOf(out, "image/jpeg", 0.85);
+        res[k] = { type: blob.type, b64: toB64(await blob.arrayBuffer()) };
+        onProgress(++done, groups.length);
+      }
+      cv.width = cv.height = 0;
+    }
+    return res;
+  }
+
   // ../js/data.js
-  function uid(p = "id") {
+  function uid2(p = "id") {
     return p + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   }
   function esc(s) {
@@ -280,135 +533,9 @@
         errors.push(`第 ${n + 2} 列：星級需為 1~5`);
         return;
       }
-      questions.push({ id: uid("q"), text: get("text"), options: [get("a"), get("b"), get("c"), get("d")], answer, star, subject: get("subject"), explain: get("explain") });
+      questions.push({ id: uid2("q"), text: get("text"), options: [get("a"), get("b"), get("c"), get("d")], answer, star, subject: get("subject"), explain: get("explain") });
     });
     return { questions, errors };
-  }
-  function looksOfficial(text) {
-    const t = String(text || "");
-    return /[①②③④]/.test(t) && /\d{1,4}\s*[.．、]\s*[（(]\s*[1-4]{1,4}\s*[)）]/.test(t);
-  }
-  var NOISE = [
-    /^\s*\d{5}\s*\S.*(共同科目|甲級|乙級|丙級|單一級|不分級)\s*$/,
-    // 職類表頭，例如「90006 職業安全衛生共同科目 不分級」
-    /^\s*第\s*\d+\s*頁/,
-    /^\s*[-–—]?\s*\d+\s*[-–—]?\s*$/,
-    /^\s*\d+\s*\/\s*\d+\s*$/,
-    /^\s*(單選題|複選題|選擇題)\s*[:：]?\s*$/
-  ];
-  var CJK = "[\\u2e80-\\u9fff\\uff00-\\uffef①②③④。，、；：？！（）「」]";
-  var joinCJK = (s) => s.replace(new RegExp(`(${CJK})\\s+(?=${CJK})`, "g"), "$1").replace(/\s+/g, " ").trim();
-  var RADICAL = { "⺠": "民", "⻑": "長", "⻄": "西", "⻘": "青", "⻝": "食", "⺟": "母", "⻆": "角", "⻤": "鬼", "⻣": "骨", "⻨": "麥", "⻩": "黃", "⻭": "齒", "⻯": "龍", "⻜": "飛", "⻢": "馬", "⻰": "龍", "⺩": "王", "⺮": "竹", "⺶": "羊", "⻌": "辶", "⻍": "辶" };
-  function parseOfficialBank(text) {
-    const lines = String(text || "").replace(/[\u2e80-\u2fdf]/g, (c) => RADICAL[c] || c.normalize("NFKC")).replace(/\r/g, "").split("\n");
-    const parts = [];
-    for (const line of lines) {
-      if (NOISE.some((r) => r.test(line))) continue;
-      const m2 = line.match(/工作項目\s*(\d+)\s*[:：]\s*(.*)$/);
-      if (m2) {
-        const before = line.slice(0, m2.index);
-        if (before.trim() && !NOISE.some((r) => r.test(before))) parts.push(before);
-        parts.push(`${m2[2].trim()}`);
-        continue;
-      }
-      parts.push(line);
-    }
-    const all = parts.join("\n");
-    const re = /(^|[\s。．？?！!）)\u0001])(\d{1,4})\s*[.．、]\s*[（(]\s*([1-4]{1,4})\s*[)）]/g;
-    const anchors = [];
-    let m, prev = 0;
-    while (m = re.exec(all)) {
-      const n = +m[2];
-      if (n !== prev + 1 && n !== 1) continue;
-      anchors.push({ n, ans: m[3], start: m.index + m[1].length, body: m.index + m[0].length });
-      prev = n;
-    }
-    const subjectAt = (pos) => {
-      const i = all.lastIndexOf("", pos - 1);
-      if (i < 0) return "";
-      const j = all.lastIndexOf("", i - 1);
-      return j < 0 ? "" : all.slice(j + 1, i);
-    };
-    const questions = [], errors = [], skipped = { multi: 0, figure: 0, bad: 0 };
-    anchors.forEach((a, k) => {
-      const end = k + 1 < anchors.length ? anchors[k + 1].start : all.length;
-      const raw2 = all.slice(a.body, end).replace(/\u0001[^\u0001]*\u0001/g, " ");
-      const subject = joinCJK(subjectAt(a.start)).slice(0, 20);
-      const where = `${subject ? subject + " " : ""}第 ${a.n} 題`;
-      if (a.ans.length > 1) {
-        skipped.multi++;
-        return;
-      }
-      const pos = ["①", "②", "③", "④"].map((s) => raw2.indexOf(s));
-      if (pos.some((p) => p < 0) || pos.some((p, i) => i && p < pos[i - 1])) {
-        skipped.bad++;
-        errors.push(`${where}：找不到四個選項 ①～④`);
-        return;
-      }
-      const qtext = joinCJK(raw2.slice(0, pos[0]));
-      const options = pos.map((p, i) => joinCJK(raw2.slice(p + 1, i < 3 ? pos[i + 1] : void 0)).replace(/[。．\s]+$/, ""));
-      if (!qtext) {
-        skipped.bad++;
-        errors.push(`${where}：題目空白`);
-        return;
-      }
-      if (/(如|下|右|左|上|附)\s*圖|圖\s*示\s*為/.test(qtext) || options.some((o) => !o)) {
-        skipped.figure++;
-        return;
-      }
-      questions.push({ id: uid("q"), text: qtext.slice(0, 500), options: options.map((o) => o.slice(0, 200)), answer: +a.ans - 1, star: 0, subject, explain: "" });
-    });
-    const order = questions.map((q, i) => [i, (q.text + q.options.join("")).length]).sort((x, y) => x[1] - y[1]);
-    const cut = [0.25, 0.5, 0.7, 0.88];
-    order.forEach(([i], r) => {
-      const p = order.length > 1 ? r / order.length : 0;
-      questions[i].star = 1 + cut.filter((c) => p >= c).length;
-    });
-    if (!anchors.length) errors.push("找不到「1. (3) 題目①…②…③…④…」格式的題目");
-    return { questions, errors, skipped };
-  }
-  var PDFJS = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
-  var pdfjsP = null;
-  function loadPdfJs() {
-    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
-    return pdfjsP || (pdfjsP = new Promise((res, rej) => {
-      const s = document.createElement("script");
-      s.src = PDFJS + "pdf.min.js";
-      s.onload = () => {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.js";
-        res(window.pdfjsLib);
-      };
-      s.onerror = () => {
-        pdfjsP = null;
-        rej(new Error("PDF 讀取工具載入失敗，請檢查網路後再試"));
-      };
-      document.head.appendChild(s);
-    }));
-  }
-  async function pdfToText(file) {
-    const lib = await loadPdfJs();
-    const pdf = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
-    const out = [];
-    for (let p = 1; p <= pdf.numPages; p++) {
-      const tc = await (await pdf.getPage(p)).getTextContent();
-      let line = "", y = null;
-      for (const it of tc.items) {
-        const iy = it.transform ? it.transform[5] : y;
-        if (y !== null && iy !== null && Math.abs(iy - y) > 2 && line) {
-          out.push(line);
-          line = "";
-        }
-        line += it.str;
-        y = iy;
-        if (it.hasEOL) {
-          out.push(line);
-          line = "";
-          y = null;
-        }
-      }
-      if (line) out.push(line);
-    }
-    return out.join("\n");
   }
   function downloadFile(name, content, mime = "text/csv;charset=utf-8") {
     if (sandboxed) return showText(name, String(content).replace(/^\ufeff/, ""));
@@ -459,6 +586,7 @@
     }
   };
   var baseUrl = () => (CONFIG.serverUrl === "same-origin" ? location.origin : CONFIG.serverUrl).replace(/\/$/, "");
+  var imgUrl = (h) => `${baseUrl()}/api/img/${h}`;
   async function api(method, path, body) {
     const t = token.get();
     let r;
@@ -661,6 +789,47 @@
   }
   var deleteBank = (id) => api("DELETE", "banks/" + enc(id));
   var deleteQuestion = (bankId, qid) => api("DELETE", `banks/${enc(bankId)}/questions/${enc(qid)}`);
+  async function setQuestionImages(bankId, qid, figs) {
+    return (await api("PUT", `banks/${enc(bankId)}/questions/${enc(qid)}`, figs)).question;
+  }
+  var hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join("");
+  var bytesOf = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  async function uploadImages(list, onProgress = () => {
+  }) {
+    const hashes = await Promise.all(list.map(async (x) => hex(await crypto.subtle.digest("SHA-256", bytesOf(x.b64)))));
+    const uniq = [...new Map(hashes.map((h, i) => [h, list[i]])).entries()];
+    const missing = /* @__PURE__ */ new Set();
+    for (let i = 0; i < uniq.length; i += 1e3) (await api("POST", "images/missing", { hashes: uniq.slice(i, i + 1e3).map((x) => x[0]) })).missing.forEach((h) => missing.add(h));
+    const todo = uniq.filter(([h]) => missing.has(h));
+    let batch = [], size = 0, done = 0;
+    const send = async () => {
+      if (!batch.length) return;
+      const r = await api("POST", "images", { images: batch.map(([, x]) => ({ b64: x.b64 })) });
+      if (r.hashes.some((h, k) => h !== batch[k][0])) throw new Error("圖上傳後檢查不一致，請再試一次");
+      done += batch.length;
+      onProgress(done, todo.length);
+      batch = [];
+      size = 0;
+    };
+    for (const it of todo) {
+      if (size + it[1].b64.length > 9e5) await send();
+      batch.push(it);
+      size += it[1].b64.length;
+    }
+    await send();
+    return hashes;
+  }
+  async function listLibrary() {
+    return (await api("GET", "library")).library;
+  }
+  async function getLibrary(id) {
+    return (await api("GET", "library/" + enc(id))).bank;
+  }
+  var shareBank = ({ bankId, name, note }) => api("POST", "library", { bankId, name, note });
+  var unshareLibrary = (id) => api("DELETE", "library/" + enc(id));
+  async function copyLibrary(id, name) {
+    return (await api("POST", `library/${enc(id)}/copy`, { name })).bank;
+  }
   async function classes() {
     return (await settings(true)).classes || [];
   }
@@ -697,8 +866,8 @@
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
     const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITER }, key, 256);
-    const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-    return { s: hex(salt), h: hex(bits), i: PBKDF2_ITER };
+    const hex2 = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+    return { s: hex2(salt), h: hex2(bits), i: PBKDF2_ITER };
   }
   async function importInitPasswords(records, overwrite, onProgress = () => {
   }) {
@@ -794,6 +963,29 @@
     t = String(t || "").replace(/\s+/g, " ").trim();
     return t.length > n ? t.slice(0, n) + "…" : t;
   }
+  function figHTML(h, cls = "", zoom = true) {
+    return h ? `<img class="fig ${cls}" src="${esc(imgUrl(h))}" alt="圖" loading="lazy" decoding="async"${zoom ? ` data-zoom="${esc(h)}"` : ""}>` : "";
+  }
+  function optBodyHTML(text, h, zoom = false) {
+    return `${h ? figHTML(h, "opt-fig", zoom) : ""}${text ? `<span class="ot">${esc(text)}</span>` : ""}`;
+  }
+  var hasFig = (q) => !!(q && (q.img || (q.optImg || []).some(Boolean)));
+  if (typeof document !== "undefined") {
+    document.addEventListener("click", (e) => {
+      const z = e.target.closest?.("[data-zoom]");
+      if (!z) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const box = document.createElement("div");
+      box.className = "fig-zoom";
+      box.innerHTML = `<img src="${esc(imgUrl(z.dataset.zoom))}" alt="放大的圖"><span>點一下關閉</span>`;
+      box.onclick = (ev) => {
+        ev.stopPropagation();
+        box.remove();
+      };
+      document.body.appendChild(box);
+    }, true);
+  }
   function cardHTML(c, { idx = "", disabled = false, big = false } = {}) {
     const stars = "★".repeat(c.star) + "<i>" + "★".repeat(5 - c.star) + "</i>";
     const foot2 = c.type === "atk" ? `⚔ 攻擊 ${c.star}★` : c.type === "def" ? `🛡 防禦 ${c.star}★` : `${SKILLS[c.skill].icon} ${SKILLS[c.skill].name}`;
@@ -801,7 +993,7 @@
     <span class="c-type">${TYPE[c.type].ch}</span>
     <span class="c-star">${stars}</span>
     <span class="c-glyph">${c.type === "atk" ? "⚔" : c.type === "def" ? "🛡" : SKILLS[c.skill].icon}</span>
-    <span class="c-text">${esc(excerpt(c.q.text, big ? 60 : 26))}</span>
+    <span class="c-text">${hasFig(c.q) ? "🖼 " : ""}${esc(excerpt(c.q.text, big ? 60 : 26))}</span>
     <span class="c-foot">${foot2}</span>
   </button>`;
   }
@@ -903,7 +1095,8 @@
     return `<li class="rv-item ${h.timeout ? "rv-to" : ok ? "rv-ok" : "rv-ng"}">
     <div class="rv-head"><span class="rv-n">${n}</span><span class="rv-kind t-${h.type}">${TYPE[h.type].ch}</span><span class="rv-meta">${kind}・${"★".repeat(h.star)}・第 ${h.turnNo} 回合</span>${status}</div>
     <div class="rv-q">${esc(q.text)}</div>
-    <ul class="rv-opts">${q.options.map((o, k) => `<li class="${k === q.answer ? "right" : ""}${k === h.chosen && k !== q.answer ? " wrong" : ""}"><b>${"ABCD"[k]}</b><span>${esc(o)}</span>${k === q.answer ? "<em>正確答案</em>" : ""}${k === h.chosen ? `<em class="mine">${chooser}</em>` : ""}</li>`).join("")}</ul>
+    ${q.img ? `<div class="rv-fig">${figHTML(q.img)}</div>` : ""}
+    <ul class="rv-opts">${q.options.map((o, k) => `<li class="${k === q.answer ? "right" : ""}${k === h.chosen && k !== q.answer ? " wrong" : ""}"><b>${"ABCD"[k]}</b><span class="ob">${optBodyHTML(o, (q.optImg || [])[k], true)}</span>${k === q.answer ? "<em>正確答案</em>" : ""}${k === h.chosen ? `<em class="mine">${chooser}</em>` : ""}</li>`).join("")}</ul>
     ${q.explain ? `<div class="rv-ex">💡 ${esc(q.explain)}</div>` : ""}
   </li>`;
   }
@@ -1122,6 +1315,7 @@
   // ../js/battle.js
   function questionHTML(c, p) {
     const eff = c.type === "atk" ? `答對：發動 ${c.star}★ 攻擊${p?.cur?.atkBuff ? "（強化中）" : ""}，星級越高威力越大` : c.type === "def" ? `答對：架起 ${c.star}★ 防禦，減少對手下一次攻擊的傷害` : `答對：${SKILLS[c.skill].desc(c.star)}`;
+    const oi = c.q.optImg || [];
     return `
     <div class="qmodal t-${c.type}">
       <div class="q-card">${cardHTML(c, { big: true })}
@@ -1130,7 +1324,8 @@
       <div class="q-body">
         <div class="q-meta"><span class="chip">${esc(c.q.subject || "題目")}</span><span class="chip star">${"★".repeat(c.star)}</span><span class="q-timer"></span></div>
         <div class="q-text">${esc(c.q.text)}</div>
-        <div class="q-opts">${c.q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${"ABCD"[k]}</b><span>${esc(o)}</span></button>`).join("")}</div>
+        ${c.q.img ? `<div class="q-fig">${figHTML(c.q.img)}<small>點圖可以放大</small></div>` : ""}
+        <div class="q-opts${oi.some(Boolean) ? " pics" : ""}">${c.q.options.map((o, k) => `<button class="opt" data-k="${k}"><b>${"ABCD"[k]}</b><span class="ob">${optBodyHTML(o, oi[k])}</span>${oi[k] ? `<i class="zoom" data-zoom="${esc(oi[k])}" title="放大">🔍</i>` : ""}</button>`).join("")}</div>
         <div class="q-explain"></div>
         <button class="btn ghost sm q-cancel">先不出這張</button>
       </div>
@@ -2249,14 +2444,155 @@
     };
   }
   var PRESET_BANKS = [
-    { name: "建築製圖-手繪圖", subject: "建築製圖", file: "建築製圖-手繪圖.csv" },
-    { name: "建築製圖-電腦繪圖", subject: "建築製圖", file: "建築製圖-電腦繪圖.csv" },
-    { name: "共同科目（90006～90009）", subject: "共同科目", file: "共同科目-90006~90009.csv" }
+    { name: "建築製圖應用-電腦繪圖 丙級（115 學科試題）", subject: "建築製圖", file: "official-建築製圖應用-電腦繪圖.json", count: 80, figs: 10, official: true },
+    { name: "建築製圖應用-手繪圖 丙級（115 學科試題）", subject: "建築製圖", file: "official-建築製圖應用-手繪圖.json", count: 80, figs: 10, official: true },
+    { name: "汽車修護 丙級（115 學科試題）", subject: "汽車修護", file: "official-汽車修護.json", count: 80, figs: 3, official: true },
+    { name: "機器腳踏車修護 丙級（115 學科試題）", subject: "機車修護", file: "official-機器腳踏車修護.json", count: 80, figs: 2, official: true },
+    { name: "建築製圖-手繪圖", subject: "建築製圖", file: "建築製圖-手繪圖.csv", count: 46 },
+    { name: "建築製圖-電腦繪圖", subject: "建築製圖", file: "建築製圖-電腦繪圖.csv", count: 44 },
+    { name: "共同科目（90006～90009）", subject: "共同科目", file: "共同科目-90006~90009.csv", count: 60 }
   ];
+  async function presetQuestions(pb) {
+    const r = await fetch(`samples/banks/${encodeURIComponent(pb.file)}`);
+    if (!r.ok) throw new Error("題庫檔讀取失敗");
+    return /\.json$/.test(pb.file) ? (await r.json()).questions : parseQuestions(await r.text()).questions;
+  }
+  var b64Of = (buf) => {
+    let s = "";
+    const u = new Uint8Array(buf);
+    for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768));
+    return btoa(s);
+  };
+  async function imageFileB64(file) {
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) throw new Error("請選 PNG、JPG、GIF 或 WebP 的圖");
+    if (file.size <= 4e5) return { b64: b64Of(await file.arrayBuffer()) };
+    const bmp = await createImageBitmap(file);
+    const f = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * f);
+    c.height = Math.round(bmp.height * f);
+    const x = c.getContext("2d");
+    x.fillStyle = "#fff";
+    x.fillRect(0, 0, c.width, c.height);
+    x.drawImage(bmp, 0, 0, c.width, c.height);
+    let blob = await new Promise((r) => c.toBlob(r, "image/png"));
+    if (blob.size > 4e5) blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.85));
+    return { b64: b64Of(await blob.arrayBuffer()) };
+  }
+  async function attachFigures(questions, ex, say) {
+    const groups = [], key = /* @__PURE__ */ new Map();
+    const gid = (g) => {
+      if (!g.length) return -1;
+      const k = g.join(",");
+      if (!key.has(k)) {
+        key.set(k, groups.length);
+        groups.push(g);
+      }
+      return key.get(k);
+    };
+    const refs = questions.map((q) => q.fig ? { stem: gid(q.fig.stem), opts: q.fig.opts.map(gid) } : null);
+    say("剪下圖片…");
+    const crops = await cropImages(ex, groups, { onProgress: (n, t) => say(`剪下圖片 ${n}/${t}`) });
+    say("上傳圖片…");
+    const hashes = await uploadImages(crops, (n, t) => say(`上傳圖片 ${n}/${t}`));
+    questions.forEach((q, i) => {
+      const r = refs[i];
+      delete q.fig;
+      if (!r) return;
+      if (r.stem >= 0) q.img = hashes[r.stem];
+      if (r.opts.some((x) => x >= 0)) q.optImg = r.opts.map((x) => x >= 0 ? hashes[x] : "");
+    });
+  }
+  function qTableHTML(questions, { del = false, figs = false } = {}) {
+    return `<div class="tbl-wrap"><table class="tbl qtbl"><thead><tr><th>星級</th><th>題目</th><th>選項</th><th>答案</th>${del || figs ? "<th></th>" : ""}</tr></thead><tbody>
+    ${questions.slice().sort((x, y) => x.star - y.star).map((q) => `<tr data-q="${esc2(q.id)}"><td class="stars">${"★".repeat(q.star)}</td>
+      <td>${esc2(q.text)}${q.img ? `<br>${figHTML(q.img)}` : ""}<small>${esc2(q.subject || "")}</small></td>
+      <td class="opts">${q.options.map((o, k) => `<span class="${k === q.answer ? "ans" : ""}">${"ABCD"[k]}. ${figHTML((q.optImg || [])[k])}${esc2(o)}</span>`).join("")}</td><td><b>${"ABCD"[q.answer]}</b></td>
+      ${del || figs ? `<td><div class="row wrap acts">${figs ? `<button class="btn ghost sm" data-figq="${esc2(q.id)}" title="加圖、換圖">🖼 圖</button>` : ""}${del ? `<button class="btn ghost sm" data-delq="${esc2(q.id)}">刪</button>` : ""}</div></td>` : ""}</tr>`).join("")}</tbody></table></div>`;
+  }
+  function editFigs(meta, q, back) {
+    const cur = { img: q.img || "", optImg: [0, 1, 2, 3].map((k) => (q.optImg || [])[k] || "") };
+    const files = {};
+    const preview = {};
+    const rows = [["img", "題目", q.text], ...[0, 1, 2, 3].map((k) => [k, `選項 ${"ABCD"[k]}${k === q.answer ? " ✔" : ""}`, q.options[k]])];
+    const m = modal(`🖼 圖：${esc2(excerpt(q.text, 24))}`, `<div class="fig-edit">${rows.map(([key, label, txt]) => `<div class="fe-row" data-key="${key}"><b>${label}</b>
+      <div><div class="fe-img"></div><div class="fe-txt">${esc2(excerpt(txt || "（沒有文字）", 40))}</div></div>
+      <div class="fe-btns"><button class="btn ghost sm" type="button" data-pick>選圖</button><button class="btn ghost sm" type="button" data-clear>拿掉</button></div></div>`).join("")}
+    <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="fefile">
+    <p class="note">選項沒有文字時一定要有圖。圖會縮小到適合手機看的大小。</p>
+    <div class="row wrap"><button class="btn primary" type="button" id="fesave">儲存</button><button class="btn ghost" type="button" id="feback">← 回題目列表</button></div></div>`, { wide: true });
+    const get = (key) => key === "img" ? cur.img : cur.optImg[key];
+    const set = (key, v) => {
+      if (key === "img") cur.img = v;
+      else cur.optImg[key] = v;
+    };
+    const paint = () => m.el.querySelectorAll(".fe-row").forEach((r) => {
+      const key = r.dataset.key === "img" ? "img" : +r.dataset.key;
+      r.querySelector(".fe-img").innerHTML = preview[key] ? `<img class="fig" src="${preview[key]}" alt="新的圖">` : get(key) ? figHTML(get(key)) : '<span class="dim">沒有圖</span>';
+    });
+    paint();
+    let picking = null;
+    const fi = m.el.querySelector("#fefile");
+    fi.onchange = async () => {
+      const f = fi.files[0];
+      fi.value = "";
+      if (!f || picking === null) return;
+      try {
+        files[picking] = await imageFileB64(f);
+        preview[picking] = URL.createObjectURL(f);
+        set(picking, "new");
+        paint();
+      } catch (e) {
+        toast(e.message, "bad");
+      }
+    };
+    m.el.onclick = (e) => {
+      const r = e.target.closest(".fe-row");
+      if (!r) return;
+      const key = r.dataset.key === "img" ? "img" : +r.dataset.key;
+      if (e.target.closest("[data-pick]")) {
+        picking = key;
+        fi.click();
+      }
+      if (e.target.closest("[data-clear]")) {
+        delete files[key];
+        delete preview[key];
+        set(key, "");
+        paint();
+      }
+    };
+    m.el.querySelector("#feback").onclick = back;
+    m.el.querySelector("#fesave").onclick = (e) => busy(e.target, async () => {
+      if (q.options.some((o, k) => !o && !cur.optImg[k])) throw new Error("沒有文字的選項一定要有圖");
+      const keys = Object.keys(files).map((k) => k === "img" ? "img" : +k);
+      if (keys.length) {
+        const hs = await uploadImages(keys.map((k) => files[k]));
+        keys.forEach((k, i) => set(k, hs[i]));
+      }
+      const saved = await setQuestionImages(meta.id, q.id, { img: cur.img, optImg: cur.optImg });
+      Object.assign(q, { img: saved.img, optImg: saved.optImg });
+      if (!saved.img) delete q.img;
+      if (!saved.optImg) delete q.optImg;
+      toast("已儲存", "good");
+      back();
+    });
+  }
   async function teacherBanks(v, u, alive = () => true) {
-    const banks = await listBanks();
+    const [banks, library] = await Promise.all([listBanks(), listLibrary().catch(() => null)]);
     if (!alive()) return;
     const mine = (b) => b.ownerId === u.uid || u.role === "admin";
+    const sharedOf = (b) => (library || []).find((x) => x.srcBankId === b.id && x.schoolId === u.schoolId);
+    const libMine = (x) => x.schoolId === u.schoolId && (x.ownerId === u.uid || u.role === "admin");
+    const figTag = (n) => n ? `・🖼 ${n} 題有圖` : "";
+    const day = (ts) => {
+      const d = new Date(ts);
+      return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+    };
+    const item = (key, x, sub, extra = "") => `<div class="lib-item" data-s="${esc2([x.name, x.subject, x.schoolName, x.ownerName, x.note].join(" "))}">
+      <b>${esc2(x.name)}</b><small>${esc2(x.subject || "")}${x.subject ? "・" : ""}${x.count} 題${figTag(x.figs)}</small>${sub ? `<small>${sub}</small>` : ""}
+      ${x.note ? `<div class="lib-note">${esc2(x.note)}</div>` : ""}
+      <div class="bank-btns"><button class="btn ghost sm" type="button" data-lprev="${key}">預覽</button><button class="btn primary sm" type="button" data-ladd="${key}">＋ 加入</button>${extra}</div></div>`;
+    const official = PRESET_BANKS.map((p, i) => [p, i]).filter(([p]) => p.official), own = PRESET_BANKS.map((p, i) => [p, i]).filter(([p]) => !p.official);
     v.innerHTML = `
   <div class="room-grid">
     <form class="panel" id="newbank">
@@ -2267,17 +2603,40 @@
       <label>或直接從 Excel（或題庫 PDF）複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
       <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/questions_sample.csv" download>下載範例檔</a></div>
       <p class="note">CSV 欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。Excel 請另存「CSV UTF-8」。</p>
-      <p class="note">🏅 <b>技能檢定學科題庫</b>：從勞動部技能檢定中心下載的題庫 PDF 可以直接上傳，「工作項目」會當成科目。遊戲是四選一，所以複選題和需要看圖的題目不會匯入；官方沒有難度，星級依題目長短自動分。</p>
-      <div class="field-label">📦 現成練習題庫（按一下就加入全校題庫）</div>
-      <div class="row wrap">${PRESET_BANKS.map((b, i) => `<button class="btn ghost sm" type="button" data-preset="${i}">＋ ${esc2(b.name)}</button>`).join("")}</div>
+      <p class="note">🏅 <b>技能檢定學科題庫</b>：勞動部技能檢定中心的題庫 PDF 或學科測試試題 PDF 可以直接上傳，<b>看圖題的圖會一起匯入</b>（題目的圖、A～D 選項的圖都可以）。「工作項目」會當成科目；複選題不匯入（遊戲是四選一）；官方沒有難度，星級依題目長短自動分。從 PDF 複製貼上的文字沒有圖，看圖題會略過，請直接上傳 PDF。</p>
+      <p class="note">匯入後在「檢視」裡可以幫題目加圖、換圖。</p>
     </form>
     <div class="panel">
       <h2>📚 全校題庫</h2>
-      <div class="bank-list">${banks.map((b, i) => `<div class="bank"><div><b>${esc2(b.name)}</b><small>${esc2(b.subject || "")}${b.subject ? "・" : ""}${esc2(b.ownerName || "")}・共 ${b.count} 題</small>
+      <div class="bank-list">${banks.map((b, i) => `<div class="bank"><div><b>${esc2(b.name)}</b><small>${esc2(b.subject || "")}${b.subject ? "・" : ""}${esc2(b.ownerName || "")}・共 ${b.count} 題${figTag(b.figs)}${sharedOf(b) ? '・<span class="tag ok">已分享</span>' : ""}</small>
           <div class="star-dist sm">${b.stars.map((n, k) => `<div><span>${k + 1}★</span><b>${n}</b></div>`).join("")}</div></div>
-          <div class="bank-btns"><button class="btn ghost sm" type="button" data-vbank="${i}">檢視</button>${mine(b) ? `<button class="btn ghost sm" type="button" data-delbank="${i}">刪除</button>` : ""}</div></div>`).join("") || '<p class="empty">尚無題庫</p>'}</div>
+          <div class="bank-btns"><button class="btn ghost sm" type="button" data-vbank="${i}">檢視</button>${mine(b) && library ? `<button class="btn ghost sm" type="button" data-share="${i}" title="分享到現成練習題庫，其他學校也能用">${sharedOf(b) ? "🔄 更新分享" : "📤 分享"}</button>` : ""}${mine(b) ? `<button class="btn ghost sm" type="button" data-delbank="${i}">刪除</button>` : ""}</div></div>`).join("") || '<p class="empty">尚無題庫</p>'}</div>
+    </div>
+    <div class="panel lib">
+      <div class="lib-head"><h2>📦 現成練習題庫</h2><input class="search sm" id="libq" placeholder="🔍 找題庫、科目、學校"></div>
+      <p class="note">按「＋ 加入」會複製一份到全校題庫，之後可以自己刪題、換圖，不會影響別人。自己學校的題庫按「📤 分享」，<b>每間學校</b>的老師都能在這裡看到並加入使用（學生看不到題庫）。</p>
+      <h3 class="lib-sec">🏅 技能檢定學科試題（官方題目，含看圖題）</h3>
+      <div class="lib-list">${official.map(([p, i]) => item("p" + i, p, "網站內建")).join("")}</div>
+      <h3 class="lib-sec">🏫 各校分享</h3>
+      ${library === null ? '<p class="empty">暫時讀不到各校分享的題庫，請稍後重新整理。</p>' : library.length ? `<div class="lib-list">${library.map((x, i) => item(
+      "l" + i,
+      x,
+      `${esc2(x.schoolName)}・${esc2(x.ownerName)}・${day(x.updatedAt || x.createdAt)}`,
+      libMine(x) ? `<button class="btn ghost sm" type="button" data-unshare="${i}">取消分享</button>` : ""
+    )).join("")}</div>` : '<p class="empty">還沒有學校分享題庫。在「全校題庫」按「📤 分享」，就會出現在這裡。</p>'}
+      <h3 class="lib-sec">✏️ 自編練習題（依學科範圍編寫，不是官方題目）</h3>
+      <div class="lib-list">${own.map(([p, i]) => item("p" + i, p, "網站內建")).join("")}</div>
     </div>
   </div>`;
+    const reload = () => teacherBanks(v, u);
+    const libOf = (key) => key[0] === "p" ? { preset: PRESET_BANKS[+key.slice(1)] } : { lib: library[+key.slice(1)] };
+    const lq = v.querySelector("#libq");
+    lq.oninput = () => {
+      const t = lq.value.trim().toLowerCase();
+      v.querySelectorAll(".lib-item").forEach((r) => {
+        r.hidden = !!t && !r.dataset.s.toLowerCase().includes(t);
+      });
+    };
     v.querySelector("#newbank").onsubmit = async (e) => {
       e.preventDefault();
       const f = new FormData(e.target);
@@ -2285,51 +2644,38 @@
       const isPdf = file && file.size && (/\.pdf$/i.test(file.name) || file.type === "application/pdf");
       const btn = e.target.querySelector("button");
       busy(btn, async () => {
-        let text;
+        const say = (t) => {
+          btn.textContent = t;
+        };
+        let text, ex = null;
         try {
-          text = isPdf ? await pdfToText(file) : file && file.size ? await readFile(file) : f.get("paste");
+          if (isPdf) {
+            say("讀取 PDF…");
+            ex = await pdfExtract(file);
+            text = ex.text;
+          } else text = file && file.size ? await readFile(file) : f.get("paste");
         } catch (err) {
           return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : "檔案讀不出來", "bad");
         }
-        if (!String(text || "").trim()) return toast(isPdf ? "PDF 裡沒有文字（可能是掃描圖檔）" : "請上傳檔案或貼上內容", "bad");
-        const official = isPdf || looksOfficial(text);
-        const { questions, errors, skipped } = official ? parseOfficialBank(text) : parseQuestions(text);
-        if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? "這份題庫都是複選題或看圖題，沒有可匯入的題目" : "沒有可匯入的題目"), "bad");
+        if (!String(text || "").replace(/\u0002\d+\u0002/g, "").trim()) return toast(isPdf ? "PDF 裡沒有文字（可能是掃描圖檔）" : "請上傳檔案或貼上內容", "bad");
+        const official2 = isPdf || looksOfficial(text);
+        const { questions, errors, skipped, figures } = official2 ? parseOfficialBank(text) : parseQuestions(text);
+        if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? "這份題庫都是複選題或沒有圖的看圖題，沒有可匯入的題目" : "沒有可匯入的題目"), "bad");
+        if (figures && ex) await attachFigures(questions, ex, say);
+        else questions.forEach((q) => delete q.fig);
+        say("儲存題目…");
         await addBank({ name: f.get("name").trim(), subject: f.get("subject").trim(), questions });
-        const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `需要看圖的題目 ${skipped.figure} 題`].filter(Boolean) : [];
-        if (errors.length || skip.length) modal(errors.length ? "部分題目未匯入" : "匯入完成", `<p>成功匯入 ${questions.length} 題${official ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map((s) => `${s}★ ${questions.filter((q) => q.star === s).length}`).join("、")}）` : ""}。</p>
-        ${skip.length ? `<p>遊戲是四選一，略過${skip.join("、")}。</p>` : ""}
+        const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `找不到圖的看圖題 ${skipped.figure} 題`].filter(Boolean) : [];
+        const figNote = figures ? `其中 ${figures} 題有圖。` : "";
+        if (errors.length || skip.length || figures) modal(errors.length ? "部分題目未匯入" : "匯入完成", `<p>成功匯入 ${questions.length} 題${official2 ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map((s) => `${s}★ ${questions.filter((q) => q.star === s).length}`).join("、")}）` : ""}。${figNote}</p>
+        ${figures ? '<p class="note">🖼 圖是依 PDF 的位置自動對到題目和選項的，請在「檢視」看一下；對錯的可以按「🖼 圖」換掉。</p>' : ""}
+        ${skip.length ? `<p>略過${skip.join("、")}。${skipped.figure ? "（從 PDF 複製貼上的文字沒有圖，請直接上傳 PDF）" : ""}</p>` : ""}
         ${errors.length ? `<p>以下 ${errors.length} 筆有問題：</p><ul class="errs">${errors.slice(0, 200).map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>` : ""}`);
         else toast(`成功匯入 ${questions.length} 題`, "good");
-        await teacherBanks(v, u);
+        await reload();
       });
     };
-    v.onclick = async (e) => {
-      const pi = e.target.closest("[data-preset]")?.dataset.preset;
-      if (pi !== void 0) {
-        const pb = PRESET_BANKS[pi];
-        if (banks.some((b2) => b2.name === pb.name) && !await ask(`全校題庫已經有「${pb.name}」，還要再加入一份嗎？`, { ok: "再加入一份" })) return;
-        return busy(e.target, async () => {
-          const r = await fetch(`samples/banks/${encodeURIComponent(pb.file)}`);
-          if (!r.ok) throw new Error("題庫檔讀取失敗");
-          const { questions } = parseQuestions(await r.text());
-          await addBank({ name: pb.name, subject: pb.subject, questions });
-          toast(`已加入「${pb.name}」${questions.length} 題`, "good");
-          await teacherBanks(v, u);
-        });
-      }
-      const vi = e.target.closest("[data-vbank]")?.dataset.vbank;
-      const di = e.target.closest("[data-delbank]")?.dataset.delbank;
-      if (di !== void 0) {
-        const b2 = banks[di];
-        if (!await ask("確定刪除這個題庫？使用這個題庫的教室將不會再出這個題庫的題目。", { ok: "刪除", danger: true })) return;
-        return busy(e.target, async () => {
-          await deleteBank(b2.id);
-          await teacherBanks(v, u);
-        });
-      }
-      if (vi === void 0) return;
-      const meta = banks[vi];
+    const openBank = async (meta) => {
       const m = modal(esc2(meta.name), loadingHTML("載入題目…"), { wide: true });
       let b;
       try {
@@ -2338,19 +2684,91 @@
         m.el.innerHTML = `<p class="empty">${esc2(err.message)}</p>`;
         return;
       }
-      m.el.innerHTML = `<div class="tbl-wrap"><table class="tbl qtbl"><thead><tr><th>星級</th><th>題目</th><th>選項</th><th>答案</th><th></th></tr></thead><tbody>
-      ${b.questions.slice().sort((x, y) => x.star - y.star).map((q) => `<tr><td class="stars">${"★".repeat(q.star)}</td><td>${esc2(q.text)}<small>${esc2(q.subject || "")}</small></td>
-      <td class="opts">${q.options.map((o, k) => `<span class="${k === q.answer ? "ans" : ""}">${"ABCD"[k]}. ${esc2(o)}</span>`).join("")}</td><td><b>${"ABCD"[q.answer]}</b></td>
-      <td>${mine(meta) ? `<button class="btn ghost sm" data-delq="${esc2(q.id)}">刪</button>` : ""}</td></tr>`).join("")}</tbody></table></div>`;
-      m.el.onclick = (ev) => {
-        const qid = ev.target.closest("[data-delq]")?.dataset.delq;
-        if (!qid) return;
-        busy(ev.target, async () => {
-          await deleteQuestion(meta.id, qid);
-          ev.target.closest("tr")?.remove();
-          meta.count--;
+      const show = () => {
+        const mm = modal(esc2(meta.name), `${mine(meta) ? '<p class="note">按「🖼 圖」可以幫題目或選項加圖、換圖。</p>' : ""}${qTableHTML(b.questions, { del: mine(meta), figs: mine(meta) })}`, { wide: true });
+        mm.el.onclick = (ev) => {
+          const fq = ev.target.closest("[data-figq]")?.dataset.figq;
+          if (fq) return editFigs(meta, b.questions.find((x) => x.id === fq), show);
+          const qid = ev.target.closest("[data-delq]")?.dataset.delq;
+          if (!qid) return;
+          busy(ev.target, async () => {
+            await deleteQuestion(meta.id, qid);
+            b.questions = b.questions.filter((x) => x.id !== qid);
+            ev.target.closest("tr")?.remove();
+            meta.count--;
+          });
+        };
+      };
+      show();
+    };
+    const shareBank2 = (b) => {
+      const s = sharedOf(b);
+      const m = modal(s ? "🔄 更新分享" : "📤 分享到現成練習題庫", `<form id="shf">
+      <label>名稱<input name="name" maxlength="60" value="${esc2(s?.name || b.name)}" required></label>
+      <label>說明（選填）<input name="note" maxlength="200" value="${esc2(s?.note || "")}" placeholder="例如 115 年度學科試題，含看圖題"></label>
+      <p class="note">分享後，<b>所有學校</b>的老師和註冊組都看得到這個題庫的題目和答案，也能加入自己學校使用（學生看不到）。會顯示你的學校和名字。</p>
+      ${s ? '<p class="note">更新後會換成這個題庫現在的題目；已經加入的學校，他們的那一份不會改變。</p>' : '<p class="note">之後題目有修改，再按一次「🔄 更新分享」就會換成最新的題目。</p>'}
+      <button class="btn primary">${s ? "更新" : "分享"}</button></form>`);
+      const f = m.el.querySelector("#shf");
+      f.onsubmit = (ev) => {
+        ev.preventDefault();
+        const d = new FormData(f);
+        busy(f.querySelector(".btn.primary"), async () => {
+          const r = await shareBank({ bankId: b.id, name: String(d.get("name")).trim(), note: String(d.get("note")).trim() });
+          m.close();
+          toast(r.updated ? "已更新分享的題目" : "已分享，其他學校現在可以加入這個題庫", "good");
+          await reload();
         });
       };
+    };
+    v.onclick = async (e) => {
+      const pk = e.target.closest("[data-lprev]")?.dataset.lprev;
+      if (pk) {
+        const { preset, lib } = libOf(pk);
+        const m = modal(esc2((preset || lib).name), loadingHTML("載入題目…"), { wide: true });
+        try {
+          const qs = preset ? await presetQuestions(preset) : (await getLibrary(lib.id)).questions;
+          m.el.innerHTML = `${preset?.official ? '<p class="note">勞動部技能檢定學科測試試題，題目和答案照官方版本；看圖題的圖從試題 PDF 擷取。</p>' : ""}${qTableHTML(qs)}`;
+        } catch (err) {
+          m.el.innerHTML = `<p class="empty">${esc2(err.message)}</p>`;
+        }
+        return;
+      }
+      const ak = e.target.closest("[data-ladd]")?.dataset.ladd;
+      if (ak) {
+        const { preset, lib } = libOf(ak);
+        const x = preset || lib;
+        if (banks.some((b) => b.name === x.name) && !await ask(`全校題庫已經有「${x.name}」，還要再加入一份嗎？`, { ok: "再加入一份" })) return;
+        return busy(e.target, async () => {
+          if (preset) await addBank({ name: preset.name, subject: preset.subject, questions: await presetQuestions(preset) });
+          else await copyLibrary(lib.id);
+          toast(`已加入「${x.name}」${x.count} 題`, "good");
+          await reload();
+        });
+      }
+      const ui = e.target.closest("[data-unshare]")?.dataset.unshare;
+      if (ui !== void 0) {
+        const x = library[ui];
+        if (!await ask(`取消分享「${x.name}」？其他學校就看不到了（已經加入的學校不受影響）。`, { ok: "取消分享", danger: true })) return;
+        return busy(e.target, async () => {
+          await unshareLibrary(x.id);
+          toast("已取消分享", "good");
+          await reload();
+        });
+      }
+      const si = e.target.closest("[data-share]")?.dataset.share;
+      if (si !== void 0) return shareBank2(banks[si]);
+      const di = e.target.closest("[data-delbank]")?.dataset.delbank;
+      if (di !== void 0) {
+        const b = banks[di];
+        if (!await ask(`確定刪除這個題庫？使用這個題庫的教室將不會再出這個題庫的題目。${sharedOf(b) ? "（已分享到現成練習題庫的那一份會保留，要停止分享請在下面按「取消分享」）" : ""}`, { ok: "刪除", danger: true })) return;
+        return busy(e.target, async () => {
+          await deleteBank(b.id);
+          await reload();
+        });
+      }
+      const vi = e.target.closest("[data-vbank]")?.dataset.vbank;
+      if (vi !== void 0) return openBank(banks[vi]);
     };
   }
   function showCodes(title, list, schoolCode, schoolName) {

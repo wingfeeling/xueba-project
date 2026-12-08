@@ -5,7 +5,7 @@
 import * as D from './data.js';
 import * as R from './repo.js';
 import { GOOGLE } from './config.js';
-import { cardHTML, avatarHTML, excerpt } from './battle.js';
+import { cardHTML, avatarHTML, excerpt, figHTML } from './battle.js';
 import { startOnlineBattle } from './online.js';
 import { api, connect, token, googleIdToken } from './net.js';
 import { local, sess } from './store.js';
@@ -679,16 +679,129 @@ async function editRoomFormula(room, st, reload, roomFormula, formulaProblem) {
   };
 }
 
-// 現成的練習題庫（samples/banks/），依技能檢定學科範圍自編，不是官方題目
+// ── 題庫管理 ───────────────────────────────────────────────
+// 網站內建的現成題庫（samples/banks/）：
+//   official：勞動部技能檢定學科測試試題（題目、答案照官方，含看圖題，圖在 samples/banks/img/）
+//   其他：依技能檢定學科範圍自編的練習題，不是官方題目
 const PRESET_BANKS = [
-  { name: '建築製圖-手繪圖', subject: '建築製圖', file: '建築製圖-手繪圖.csv' },
-  { name: '建築製圖-電腦繪圖', subject: '建築製圖', file: '建築製圖-電腦繪圖.csv' },
-  { name: '共同科目（90006～90009）', subject: '共同科目', file: '共同科目-90006~90009.csv' },
+  { name: '建築製圖應用-電腦繪圖 丙級（115 學科試題）', subject: '建築製圖', file: 'official-建築製圖應用-電腦繪圖.json', count: 80, figs: 10, official: true },
+  { name: '建築製圖應用-手繪圖 丙級（115 學科試題）', subject: '建築製圖', file: 'official-建築製圖應用-手繪圖.json', count: 80, figs: 10, official: true },
+  { name: '汽車修護 丙級（115 學科試題）', subject: '汽車修護', file: 'official-汽車修護.json', count: 80, figs: 3, official: true },
+  { name: '機器腳踏車修護 丙級（115 學科試題）', subject: '機車修護', file: 'official-機器腳踏車修護.json', count: 80, figs: 2, official: true },
+  { name: '建築製圖-手繪圖', subject: '建築製圖', file: '建築製圖-手繪圖.csv', count: 46 },
+  { name: '建築製圖-電腦繪圖', subject: '建築製圖', file: '建築製圖-電腦繪圖.csv', count: 44 },
+  { name: '共同科目（90006～90009）', subject: '共同科目', file: '共同科目-90006~90009.csv', count: 60 },
 ];
+async function presetQuestions(pb) {
+  const r = await fetch(`samples/banks/${encodeURIComponent(pb.file)}`);
+  if (!r.ok) throw new Error('題庫檔讀取失敗');
+  return /\.json$/.test(pb.file) ? (await r.json()).questions : D.parseQuestions(await r.text()).questions;
+}
+
+const b64Of = buf => { let s = ''; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
+/** 老師自己選的圖：太大就縮小（最長邊 1200px），回傳 { b64 } */
+async function imageFileB64(file) {
+  if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) throw new Error('請選 PNG、JPG、GIF 或 WebP 的圖');
+  if (file.size <= 400_000) return { b64: b64Of(await file.arrayBuffer()) };
+  const bmp = await createImageBitmap(file);
+  const f = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * f); c.height = Math.round(bmp.height * f);
+  const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(bmp, 0, 0, c.width, c.height);
+  let blob = await new Promise(r => c.toBlob(r, 'image/png'));
+  if (blob.size > 400_000) blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+  return { b64: b64Of(await blob.arrayBuffer()) };
+}
+
+/** PDF 裡的圖：剪下來、上傳，換成題目的 img / optImg */
+async function attachFigures(questions, ex, say) {
+  const groups = [], key = new Map();
+  const gid = g => { if (!g.length) return -1; const k = g.join(','); if (!key.has(k)) { key.set(k, groups.length); groups.push(g); } return key.get(k); };
+  const refs = questions.map(q => (q.fig ? { stem: gid(q.fig.stem), opts: q.fig.opts.map(gid) } : null));
+  say('剪下圖片…');
+  const crops = await D.cropImages(ex, groups, { onProgress: (n, t) => say(`剪下圖片 ${n}/${t}`) });
+  say('上傳圖片…');
+  const hashes = await R.uploadImages(crops, (n, t) => say(`上傳圖片 ${n}/${t}`));
+  questions.forEach((q, i) => {
+    const r = refs[i]; delete q.fig;
+    if (!r) return;
+    if (r.stem >= 0) q.img = hashes[r.stem];
+    if (r.opts.some(x => x >= 0)) q.optImg = r.opts.map(x => (x >= 0 ? hashes[x] : ''));
+  });
+}
+
+/** 題目表格（檢視題庫、預覽現成題庫共用） */
+function qTableHTML(questions, { del = false, figs = false } = {}) {
+  return `<div class="tbl-wrap"><table class="tbl qtbl"><thead><tr><th>星級</th><th>題目</th><th>選項</th><th>答案</th>${del || figs ? '<th></th>' : ''}</tr></thead><tbody>
+    ${questions.slice().sort((x, y) => x.star - y.star).map(q => `<tr data-q="${esc(q.id)}"><td class="stars">${'★'.repeat(q.star)}</td>
+      <td>${esc(q.text)}${q.img ? `<br>${figHTML(q.img)}` : ''}<small>${esc(q.subject || '')}</small></td>
+      <td class="opts">${q.options.map((o, k) => `<span class="${k === q.answer ? 'ans' : ''}">${'ABCD'[k]}. ${figHTML((q.optImg || [])[k])}${esc(o)}</span>`).join('')}</td><td><b>${'ABCD'[q.answer]}</b></td>
+      ${del || figs ? `<td><div class="row wrap acts">${figs ? `<button class="btn ghost sm" data-figq="${esc(q.id)}" title="加圖、換圖">🖼 圖</button>` : ''}${del ? `<button class="btn ghost sm" data-delq="${esc(q.id)}">刪</button>` : ''}</div></td>` : ''}</tr>`).join('')}</tbody></table></div>`;
+}
+
+/** 加圖、換圖：題目和 A～D 各一張 */
+function editFigs(meta, q, back) {
+  const cur = { img: q.img || '', optImg: [0, 1, 2, 3].map(k => (q.optImg || [])[k] || '') };
+  const files = {};   // 'img' 或 0～3 → { b64 }（還沒上傳的新圖）
+  const preview = {}; // 新圖的預覽網址
+  const rows = [['img', '題目', q.text], ...[0, 1, 2, 3].map(k => [k, `選項 ${'ABCD'[k]}${k === q.answer ? ' ✔' : ''}`, q.options[k]])];
+  const m = modal(`🖼 圖：${esc(excerpt(q.text, 24))}`, `<div class="fig-edit">${rows.map(([key, label, txt]) => `<div class="fe-row" data-key="${key}"><b>${label}</b>
+      <div><div class="fe-img"></div><div class="fe-txt">${esc(excerpt(txt || '（沒有文字）', 40))}</div></div>
+      <div class="fe-btns"><button class="btn ghost sm" type="button" data-pick>選圖</button><button class="btn ghost sm" type="button" data-clear>拿掉</button></div></div>`).join('')}
+    <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="fefile">
+    <p class="note">選項沒有文字時一定要有圖。圖會縮小到適合手機看的大小。</p>
+    <div class="row wrap"><button class="btn primary" type="button" id="fesave">儲存</button><button class="btn ghost" type="button" id="feback">← 回題目列表</button></div></div>`, { wide: true });
+  const get = key => (key === 'img' ? cur.img : cur.optImg[key]);
+  const set = (key, v) => { if (key === 'img') cur.img = v; else cur.optImg[key] = v; };
+  const paint = () => m.el.querySelectorAll('.fe-row').forEach(r => {
+    const key = r.dataset.key === 'img' ? 'img' : +r.dataset.key;
+    r.querySelector('.fe-img').innerHTML = preview[key] ? `<img class="fig" src="${preview[key]}" alt="新的圖">` : get(key) ? figHTML(get(key)) : '<span class="dim">沒有圖</span>';
+  });
+  paint();
+  let picking = null;
+  const fi = m.el.querySelector('#fefile');
+  fi.onchange = async () => {
+    const f = fi.files[0]; fi.value = '';
+    if (!f || picking === null) return;
+    try { files[picking] = await imageFileB64(f); preview[picking] = URL.createObjectURL(f); set(picking, 'new'); paint(); }
+    catch (e) { toast(e.message, 'bad'); }
+  };
+  m.el.onclick = e => {
+    const r = e.target.closest('.fe-row'); if (!r) return;
+    const key = r.dataset.key === 'img' ? 'img' : +r.dataset.key;
+    if (e.target.closest('[data-pick]')) { picking = key; fi.click(); }
+    if (e.target.closest('[data-clear]')) { delete files[key]; delete preview[key]; set(key, ''); paint(); }
+  };
+  m.el.querySelector('#feback').onclick = back;
+  m.el.querySelector('#fesave').onclick = e => busy(e.target, async () => {
+    if (q.options.some((o, k) => !o && !cur.optImg[k])) throw new Error('沒有文字的選項一定要有圖');
+    const keys = Object.keys(files).map(k => (k === 'img' ? 'img' : +k));
+    if (keys.length) {
+      const hs = await R.uploadImages(keys.map(k => files[k]));
+      keys.forEach((k, i) => set(k, hs[i]));
+    }
+    const saved = await R.setQuestionImages(meta.id, q.id, { img: cur.img, optImg: cur.optImg });
+    Object.assign(q, { img: saved.img, optImg: saved.optImg });
+    if (!saved.img) delete q.img;
+    if (!saved.optImg) delete q.optImg;
+    toast('已儲存', 'good');
+    back();
+  });
+}
+
 async function teacherBanks(v, u, alive = () => true) {
-  const banks = await R.listBanks();
+  const [banks, library] = await Promise.all([R.listBanks(), R.listLibrary().catch(() => null)]);
   if (!alive()) return;
   const mine = b => b.ownerId === u.uid || u.role === 'admin';
+  const sharedOf = b => (library || []).find(x => x.srcBankId === b.id && x.schoolId === u.schoolId);
+  const libMine = x => x.schoolId === u.schoolId && (x.ownerId === u.uid || u.role === 'admin');
+  const figTag = n => (n ? `・🖼 ${n} 題有圖` : '');
+  const day = ts => { const d = new Date(ts); return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`; };
+  const item = (key, x, sub, extra = '') => `<div class="lib-item" data-s="${esc([x.name, x.subject, x.schoolName, x.ownerName, x.note].join(' '))}">
+      <b>${esc(x.name)}</b><small>${esc(x.subject || '')}${x.subject ? '・' : ''}${x.count} 題${figTag(x.figs)}</small>${sub ? `<small>${sub}</small>` : ''}
+      ${x.note ? `<div class="lib-note">${esc(x.note)}</div>` : ''}
+      <div class="bank-btns"><button class="btn ghost sm" type="button" data-lprev="${key}">預覽</button><button class="btn primary sm" type="button" data-ladd="${key}">＋ 加入</button>${extra}</div></div>`;
+  const official = PRESET_BANKS.map((p, i) => [p, i]).filter(([p]) => p.official), own = PRESET_BANKS.map((p, i) => [p, i]).filter(([p]) => !p.official);
   v.innerHTML = `
   <div class="room-grid">
     <form class="panel" id="newbank">
@@ -699,17 +812,34 @@ async function teacherBanks(v, u, alive = () => true) {
       <label>或直接從 Excel（或題庫 PDF）複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
       <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/questions_sample.csv" download>下載範例檔</a></div>
       <p class="note">CSV 欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。Excel 請另存「CSV UTF-8」。</p>
-      <p class="note">🏅 <b>技能檢定學科題庫</b>：從勞動部技能檢定中心下載的題庫 PDF 可以直接上傳，「工作項目」會當成科目。遊戲是四選一，所以複選題和需要看圖的題目不會匯入；官方沒有難度，星級依題目長短自動分。</p>
-      <div class="field-label">📦 現成練習題庫（按一下就加入全校題庫）</div>
-      <div class="row wrap">${PRESET_BANKS.map((b, i) => `<button class="btn ghost sm" type="button" data-preset="${i}">＋ ${esc(b.name)}</button>`).join('')}</div>
+      <p class="note">🏅 <b>技能檢定學科題庫</b>：勞動部技能檢定中心的題庫 PDF 或學科測試試題 PDF 可以直接上傳，<b>看圖題的圖會一起匯入</b>（題目的圖、A～D 選項的圖都可以）。「工作項目」會當成科目；複選題不匯入（遊戲是四選一）；官方沒有難度，星級依題目長短自動分。從 PDF 複製貼上的文字沒有圖，看圖題會略過，請直接上傳 PDF。</p>
+      <p class="note">匯入後在「檢視」裡可以幫題目加圖、換圖。</p>
     </form>
     <div class="panel">
       <h2>📚 全校題庫</h2>
-      <div class="bank-list">${banks.map((b, i) => `<div class="bank"><div><b>${esc(b.name)}</b><small>${esc(b.subject || '')}${b.subject ? '・' : ''}${esc(b.ownerName || '')}・共 ${b.count} 題</small>
+      <div class="bank-list">${banks.map((b, i) => `<div class="bank"><div><b>${esc(b.name)}</b><small>${esc(b.subject || '')}${b.subject ? '・' : ''}${esc(b.ownerName || '')}・共 ${b.count} 題${figTag(b.figs)}${sharedOf(b) ? '・<span class="tag ok">已分享</span>' : ''}</small>
           <div class="star-dist sm">${b.stars.map((n, k) => `<div><span>${k + 1}★</span><b>${n}</b></div>`).join('')}</div></div>
-          <div class="bank-btns"><button class="btn ghost sm" type="button" data-vbank="${i}">檢視</button>${mine(b) ? `<button class="btn ghost sm" type="button" data-delbank="${i}">刪除</button>` : ''}</div></div>`).join('') || '<p class="empty">尚無題庫</p>'}</div>
+          <div class="bank-btns"><button class="btn ghost sm" type="button" data-vbank="${i}">檢視</button>${mine(b) && library ? `<button class="btn ghost sm" type="button" data-share="${i}" title="分享到現成練習題庫，其他學校也能用">${sharedOf(b) ? '🔄 更新分享' : '📤 分享'}</button>` : ''}${mine(b) ? `<button class="btn ghost sm" type="button" data-delbank="${i}">刪除</button>` : ''}</div></div>`).join('') || '<p class="empty">尚無題庫</p>'}</div>
+    </div>
+    <div class="panel lib">
+      <div class="lib-head"><h2>📦 現成練習題庫</h2><input class="search sm" id="libq" placeholder="🔍 找題庫、科目、學校"></div>
+      <p class="note">按「＋ 加入」會複製一份到全校題庫，之後可以自己刪題、換圖，不會影響別人。自己學校的題庫按「📤 分享」，<b>每間學校</b>的老師都能在這裡看到並加入使用（學生看不到題庫）。</p>
+      <h3 class="lib-sec">🏅 技能檢定學科試題（官方題目，含看圖題）</h3>
+      <div class="lib-list">${official.map(([p, i]) => item('p' + i, p, '網站內建')).join('')}</div>
+      <h3 class="lib-sec">🏫 各校分享</h3>
+      ${library === null ? '<p class="empty">暫時讀不到各校分享的題庫，請稍後重新整理。</p>'
+        : library.length ? `<div class="lib-list">${library.map((x, i) => item('l' + i, x, `${esc(x.schoolName)}・${esc(x.ownerName)}・${day(x.updatedAt || x.createdAt)}`,
+          libMine(x) ? `<button class="btn ghost sm" type="button" data-unshare="${i}">取消分享</button>` : '')).join('')}</div>`
+          : '<p class="empty">還沒有學校分享題庫。在「全校題庫」按「📤 分享」，就會出現在這裡。</p>'}
+      <h3 class="lib-sec">✏️ 自編練習題（依學科範圍編寫，不是官方題目）</h3>
+      <div class="lib-list">${own.map(([p, i]) => item('p' + i, p, '網站內建')).join('')}</div>
     </div>
   </div>`;
+  const reload = () => teacherBanks(v, u);
+  const libOf = key => (key[0] === 'p' ? { preset: PRESET_BANKS[+key.slice(1)] } : { lib: library[+key.slice(1)] });
+  const lq = v.querySelector('#libq');
+  lq.oninput = () => { const t = lq.value.trim().toLowerCase(); v.querySelectorAll('.lib-item').forEach(r => { r.hidden = !!t && !r.dataset.s.toLowerCase().includes(t); }); };
+
   v.querySelector('#newbank').onsubmit = async e => {
     e.preventDefault();
     const f = new FormData(e.target);
@@ -717,56 +847,105 @@ async function teacherBanks(v, u, alive = () => true) {
     const isPdf = file && file.size && (/\.pdf$/i.test(file.name) || file.type === 'application/pdf');
     const btn = e.target.querySelector('button');
     busy(btn, async () => {
-      let text;
-      try { text = isPdf ? await D.pdfToText(file) : file && file.size ? await readFile(file) : f.get('paste'); }
-      catch (err) { return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : '檔案讀不出來', 'bad'); }
-      if (!String(text || '').trim()) return toast(isPdf ? 'PDF 裡沒有文字（可能是掃描圖檔）' : '請上傳檔案或貼上內容', 'bad');
+      const say = t => { btn.textContent = t; };
+      let text, ex = null;
+      try {
+        if (isPdf) { say('讀取 PDF…'); ex = await D.pdfExtract(file); text = ex.text; }
+        else text = file && file.size ? await readFile(file) : f.get('paste');
+      } catch (err) { return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : '檔案讀不出來', 'bad'); }
+      if (!String(text || '').replace(/\u0002\d+\u0002/g, '').trim()) return toast(isPdf ? 'PDF 裡沒有文字（可能是掃描圖檔）' : '請上傳檔案或貼上內容', 'bad');
       const official = isPdf || D.looksOfficial(text);
-      const { questions, errors, skipped } = official ? D.parseOfficialBank(text) : D.parseQuestions(text);
-      if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? '這份題庫都是複選題或看圖題，沒有可匯入的題目' : '沒有可匯入的題目'), 'bad');
+      const { questions, errors, skipped, figures } = official ? D.parseOfficialBank(text) : D.parseQuestions(text);
+      if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? '這份題庫都是複選題或沒有圖的看圖題，沒有可匯入的題目' : '沒有可匯入的題目'), 'bad');
+      if (figures && ex) await attachFigures(questions, ex, say);
+      else questions.forEach(q => delete q.fig);
+      say('儲存題目…');
       await R.addBank({ name: f.get('name').trim(), subject: f.get('subject').trim(), questions });
-      const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `需要看圖的題目 ${skipped.figure} 題`].filter(Boolean) : [];
-      if (errors.length || skip.length) modal(errors.length ? '部分題目未匯入' : '匯入完成', `<p>成功匯入 ${questions.length} 題${official ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map(s => `${s}★ ${questions.filter(q => q.star === s).length}`).join('、')}）` : ''}。</p>
-        ${skip.length ? `<p>遊戲是四選一，略過${skip.join('、')}。</p>` : ''}
+      const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `找不到圖的看圖題 ${skipped.figure} 題`].filter(Boolean) : [];
+      const figNote = figures ? `其中 ${figures} 題有圖。` : '';
+      if (errors.length || skip.length || figures) modal(errors.length ? '部分題目未匯入' : '匯入完成', `<p>成功匯入 ${questions.length} 題${official ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map(s => `${s}★ ${questions.filter(q => q.star === s).length}`).join('、')}）` : ''}。${figNote}</p>
+        ${figures ? '<p class="note">🖼 圖是依 PDF 的位置自動對到題目和選項的，請在「檢視」看一下；對錯的可以按「🖼 圖」換掉。</p>' : ''}
+        ${skip.length ? `<p>略過${skip.join('、')}。${skipped.figure ? '（從 PDF 複製貼上的文字沒有圖，請直接上傳 PDF）' : ''}</p>` : ''}
         ${errors.length ? `<p>以下 ${errors.length} 筆有問題：</p><ul class="errs">${errors.slice(0, 200).map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}`);
       else toast(`成功匯入 ${questions.length} 題`, 'good');
-      await teacherBanks(v, u);
+      await reload();
     });
   };
-  v.onclick = async e => {
-    const pi = e.target.closest('[data-preset]')?.dataset.preset;
-    if (pi !== undefined) {
-      const pb = PRESET_BANKS[pi];
-      if (banks.some(b => b.name === pb.name) && !(await ask(`全校題庫已經有「${pb.name}」，還要再加入一份嗎？`, { ok: '再加入一份' }))) return;
-      return busy(e.target, async () => {
-        const r = await fetch(`samples/banks/${encodeURIComponent(pb.file)}`);
-        if (!r.ok) throw new Error('題庫檔讀取失敗');
-        const { questions } = D.parseQuestions(await r.text());
-        await R.addBank({ name: pb.name, subject: pb.subject, questions });
-        toast(`已加入「${pb.name}」${questions.length} 題`, 'good');
-        await teacherBanks(v, u);
-      });
-    }
-    const vi = e.target.closest('[data-vbank]')?.dataset.vbank;
-    const di = e.target.closest('[data-delbank]')?.dataset.delbank;
-    if (di !== undefined) {
-      const b = banks[di];
-      if (!(await ask('確定刪除這個題庫？使用這個題庫的教室將不會再出這個題庫的題目。', { ok: '刪除', danger: true }))) return;
-      return busy(e.target, async () => { await R.deleteBank(b.id); await teacherBanks(v, u); });
-    }
-    if (vi === undefined) return;
-    const meta = banks[vi];
+
+  const openBank = async meta => {
     const m = modal(esc(meta.name), loadingHTML('載入題目…'), { wide: true });
     let b;
     try { b = await R.getBank(meta.id); } catch (err) { m.el.innerHTML = `<p class="empty">${esc(err.message)}</p>`; return; }
-    m.el.innerHTML = `<div class="tbl-wrap"><table class="tbl qtbl"><thead><tr><th>星級</th><th>題目</th><th>選項</th><th>答案</th><th></th></tr></thead><tbody>
-      ${b.questions.slice().sort((x, y) => x.star - y.star).map(q => `<tr><td class="stars">${'★'.repeat(q.star)}</td><td>${esc(q.text)}<small>${esc(q.subject || '')}</small></td>
-      <td class="opts">${q.options.map((o, k) => `<span class="${k === q.answer ? 'ans' : ''}">${'ABCD'[k]}. ${esc(o)}</span>`).join('')}</td><td><b>${'ABCD'[q.answer]}</b></td>
-      <td>${mine(meta) ? `<button class="btn ghost sm" data-delq="${esc(q.id)}">刪</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
-    m.el.onclick = ev => {
-      const qid = ev.target.closest('[data-delq]')?.dataset.delq; if (!qid) return;
-      busy(ev.target, async () => { await R.deleteQuestion(meta.id, qid); ev.target.closest('tr')?.remove(); meta.count--; });
+    const show = () => {
+      const mm = modal(esc(meta.name), `${mine(meta) ? '<p class="note">按「🖼 圖」可以幫題目或選項加圖、換圖。</p>' : ''}${qTableHTML(b.questions, { del: mine(meta), figs: mine(meta) })}`, { wide: true });
+      mm.el.onclick = ev => {
+        const fq = ev.target.closest('[data-figq]')?.dataset.figq;
+        if (fq) return editFigs(meta, b.questions.find(x => x.id === fq), show);
+        const qid = ev.target.closest('[data-delq]')?.dataset.delq; if (!qid) return;
+        busy(ev.target, async () => { await R.deleteQuestion(meta.id, qid); b.questions = b.questions.filter(x => x.id !== qid); ev.target.closest('tr')?.remove(); meta.count--; });
+      };
     };
+    show();
+  };
+
+  const shareBank = b => {
+    const s = sharedOf(b);
+    const m = modal(s ? '🔄 更新分享' : '📤 分享到現成練習題庫', `<form id="shf">
+      <label>名稱<input name="name" maxlength="60" value="${esc(s?.name || b.name)}" required></label>
+      <label>說明（選填）<input name="note" maxlength="200" value="${esc(s?.note || '')}" placeholder="例如 115 年度學科試題，含看圖題"></label>
+      <p class="note">分享後，<b>所有學校</b>的老師和註冊組都看得到這個題庫的題目和答案，也能加入自己學校使用（學生看不到）。會顯示你的學校和名字。</p>
+      ${s ? '<p class="note">更新後會換成這個題庫現在的題目；已經加入的學校，他們的那一份不會改變。</p>' : '<p class="note">之後題目有修改，再按一次「🔄 更新分享」就會換成最新的題目。</p>'}
+      <button class="btn primary">${s ? '更新' : '分享'}</button></form>`);
+    const f = m.el.querySelector('#shf');
+    f.onsubmit = ev => {
+      ev.preventDefault();
+      const d = new FormData(f);
+      busy(f.querySelector('.btn.primary'), async () => {
+        const r = await R.shareBank({ bankId: b.id, name: String(d.get('name')).trim(), note: String(d.get('note')).trim() });
+        m.close(); toast(r.updated ? '已更新分享的題目' : '已分享，其他學校現在可以加入這個題庫', 'good'); await reload();
+      });
+    };
+  };
+
+  v.onclick = async e => {
+    const pk = e.target.closest('[data-lprev]')?.dataset.lprev;
+    if (pk) {
+      const { preset, lib } = libOf(pk);
+      const m = modal(esc((preset || lib).name), loadingHTML('載入題目…'), { wide: true });
+      try {
+        const qs = preset ? await presetQuestions(preset) : (await R.getLibrary(lib.id)).questions;
+        m.el.innerHTML = `${preset?.official ? '<p class="note">勞動部技能檢定學科測試試題，題目和答案照官方版本；看圖題的圖從試題 PDF 擷取。</p>' : ''}${qTableHTML(qs)}`;
+      } catch (err) { m.el.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
+      return;
+    }
+    const ak = e.target.closest('[data-ladd]')?.dataset.ladd;
+    if (ak) {
+      const { preset, lib } = libOf(ak);
+      const x = preset || lib;
+      if (banks.some(b => b.name === x.name) && !(await ask(`全校題庫已經有「${x.name}」，還要再加入一份嗎？`, { ok: '再加入一份' }))) return;
+      return busy(e.target, async () => {
+        if (preset) await R.addBank({ name: preset.name, subject: preset.subject, questions: await presetQuestions(preset) });
+        else await R.copyLibrary(lib.id);
+        toast(`已加入「${x.name}」${x.count} 題`, 'good');
+        await reload();
+      });
+    }
+    const ui = e.target.closest('[data-unshare]')?.dataset.unshare;
+    if (ui !== undefined) {
+      const x = library[ui];
+      if (!(await ask(`取消分享「${x.name}」？其他學校就看不到了（已經加入的學校不受影響）。`, { ok: '取消分享', danger: true }))) return;
+      return busy(e.target, async () => { await R.unshareLibrary(x.id); toast('已取消分享', 'good'); await reload(); });
+    }
+    const si = e.target.closest('[data-share]')?.dataset.share;
+    if (si !== undefined) return shareBank(banks[si]);
+    const di = e.target.closest('[data-delbank]')?.dataset.delbank;
+    if (di !== undefined) {
+      const b = banks[di];
+      if (!(await ask(`確定刪除這個題庫？使用這個題庫的教室將不會再出這個題庫的題目。${sharedOf(b) ? '（已分享到現成練習題庫的那一份會保留，要停止分享請在下面按「取消分享」）' : ''}`, { ok: '刪除', danger: true }))) return;
+      return busy(e.target, async () => { await R.deleteBank(b.id); await reload(); });
+    }
+    const vi = e.target.closest('[data-vbank]')?.dataset.vbank;
+    if (vi !== undefined) return openBank(banks[vi]);
   };
 }
 

@@ -4,16 +4,17 @@
 //
 // 資料表：
 //   docs(col, id, data)          一筆資料一列，data 是 JSON；col 是種類（grades、rooms、battles…）
+//                                題目的圖也存在這裡（col = images，id 是圖的 SHA-256，data 裡是 base64）
 //   battle_players(student_no, battle_id)   查「某位學生打過的對戰」用（student_no 存「學校代碼|學號」）
 // 多校共用一個資料庫：每筆資料都記著 schoolId，伺服器每次讀寫都檢查是不是同一間學校。
 // 查詢常用的欄位都有索引（只建在該種類上），讀取時只掃描符合的列，省 D1 的「讀取列數」額度。
 // 資料表第一次執行時自動建立，不需要在主控台執行任何 SQL。
 // ─────────────────────────────────────────────────────────────
-const SCHEMA_VERSION = 2;
-export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'rooms', 'battles', 'studentStats', 'mastery', 'logs'];
+const SCHEMA_VERSION = 3;
+export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'library', 'librarySecrets', 'images', 'rooms', 'battles', 'studentStats', 'mastery', 'logs'];
 const INDEXES = [
   ['accounts', 'schoolId'], ['accounts', 'classKey'],
-  ['rooms', 'ownerId'], ['rooms', 'schoolId'], ['rooms', 'name'], ['banks', 'schoolId'],
+  ['rooms', 'ownerId'], ['rooms', 'schoolId'], ['rooms', 'name'], ['banks', 'schoolId'], ['library', 'srcBankId'],
   ['grades', 'classKey'], ['studentStats', 'classKey'],
   ['battles', 'endedAt'], ['battles', 'roomCode'], ['logs', 'sk'],
 ];

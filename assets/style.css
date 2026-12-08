@@ -537,3 +537,38 @@ body[data-view="battle"] #topbar { display: none; }
 .room-formula summary { cursor: pointer; font-weight: 700; }
 .warn-t { color: #b26a00; font-weight: 700; }
 .dim { color: var(--dim); }
+
+/* ── 題目的圖（看圖題）── */
+img.fig { display: inline-block; max-width: 100%; height: auto; background: #fff; border-radius: 8px; vertical-align: middle; }
+img.fig[data-zoom] { cursor: zoom-in; }
+.q-fig { margin: -.3em 0 1em; text-align: center; }
+.q-fig img.fig { max-height: min(36vh, 340px); border: 1px solid var(--line); padding: 4px; }
+.q-fig small { display: block; color: var(--dim); font-size: .75rem; margin-top: .25em; }
+.opt { position: relative; }
+.opt .ob, .rv-opts .ob { display: flex; flex-direction: column; align-items: flex-start; gap: .3em; min-width: 0; }
+.opt img.opt-fig { max-height: 120px; }
+.opt .zoom { position: absolute; right: .35em; top: .3em; font-style: normal; font-size: .8rem; line-height: 1; padding: .25em; border-radius: 6px; background: #fff; border: 1px solid var(--line); cursor: zoom-in; opacity: .8; }
+.opt .zoom:hover { opacity: 1; }
+.rv-fig { margin: -.2em 0 .6em; } .rv-fig img.fig { max-height: 150px; border: 1px solid var(--line); padding: 3px; }
+.rv-opts img.opt-fig { max-height: 64px; }
+.fig-zoom { position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center; align-content: center; gap: .6em; background: rgba(12, 14, 34, .84); cursor: zoom-out; animation: pop .2s; }
+.fig-zoom img { max-width: 94vw; max-height: 86vh; background: #fff; border-radius: 12px; padding: 10px; image-rendering: auto; }
+.fig-zoom span { color: #fff; font-size: .85rem; opacity: .8; }
+.qtbl img.fig { max-height: 72px; border: 1px solid var(--line); padding: 2px; margin: .25em 0; }
+.qtbl .opts img.fig { max-height: 40px; margin: 0 .2em; }
+.qtbl .qimg-btn { margin-top: .3em; }
+.fig-edit { display: grid; gap: .7em; }
+.fig-edit .fe-row { display: grid; grid-template-columns: 4.5em 1fr auto; gap: .6em; align-items: center; padding: .55em .7em; border: 1px solid var(--line); border-radius: 12px; background: var(--panel2); }
+.fig-edit .fe-row b { font-size: .9rem; } .fig-edit .fe-row .fe-txt { font-size: .85rem; color: var(--dim); }
+.fig-edit .fe-row img.fig { max-height: 70px; border: 1px solid var(--line); padding: 2px; }
+.fig-edit .fe-btns { display: flex; gap: .3em; flex-wrap: wrap; justify-content: flex-end; }
+/* 現成練習題庫 */
+.panel.lib { grid-column: 1 / -1; }
+.lib-head { display: flex; flex-wrap: wrap; gap: .6em; align-items: center; justify-content: space-between; }
+.lib-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: .7em; margin-top: .8em; }
+.lib-item { display: flex; flex-direction: column; gap: .35em; padding: .85em 1em; border-radius: 14px; background: var(--panel2); border: 1px solid var(--line); }
+.lib-item b { font-size: 1rem; } .lib-item small { color: var(--dim); }
+.lib-item .lib-note { font-size: .82rem; color: var(--dim); }
+.lib-item .bank-btns { margin-top: auto; padding-top: .3em; flex-wrap: wrap; }
+.lib-sec { margin: 1.1em 0 0; font-size: .95rem; }
+@media (max-width: 640px) { .q-opts.pics { grid-template-columns: 1fr 1fr; } .opt img.opt-fig { max-height: 90px; } }
