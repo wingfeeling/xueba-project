@@ -2829,12 +2829,13 @@
   <div class="room-grid">
     <form class="panel" id="newbank">
       <h2>📥 匯入題庫</h2>
-      <label>題庫名稱<input name="name" placeholder="例如 汽車修護丙級 引擎（JSON 檔裡有名稱時可以不填）"></label>
+      <label>題庫名稱<input name="name" placeholder="例如 汽車修護丙級（沒填時用 JSON 裡的名稱或第一個檔名）"></label>
       <label>科目<input name="subject" placeholder="例如 汽修"></label>
-      <label>上傳題庫 JSON、CSV 或技能檢定題庫 PDF<input type="file" name="file" accept=".json,.csv,.txt,.tsv,.pdf"></label>
+      <label>上傳題庫 JSON、CSV 或技能檢定題庫 PDF（可以一次選很多個檔案，會合成一個題庫）<input type="file" name="file" multiple accept=".json,.csv,.txt,.tsv,.pdf"></label>
       <label>或直接從 Excel（或題庫 PDF）複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
       <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/${encodeURIComponent("題庫匯入範例.json")}" download="題庫匯入範例.json">下載範例＋格式說明（JSON，可含圖）</a><a class="btn ghost" href="samples/questions_sample.csv" download>CSV 範例</a></div>
       <p class="note">📄 <b>題庫 JSON</b>（建議）：可以含題目和選項的圖，「⬇ 匯出」下載的檔案就是這個格式，可以直接再匯入（例如搬到別的學校）。範例檔裡的「說明」寫了完整的格式；其他格式的題庫（Word、Excel、別的網站…）連同範例檔交給 AI，請它照說明轉成這個格式就能匯入。</p>
+      <p class="note">📂 <b>一次可以選很多個檔案</b>（JSON、CSV、PDF 可以混在一起），全部合成<b>一個題庫</b>；不同檔案裡一模一樣的題目只留一題。</p>
       <p class="note">CSV 欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。Excel 請另存「CSV UTF-8」。</p>
       <p class="note">🏅 <b>技能檢定學科題庫</b>：勞動部技能檢定中心的題庫 PDF 或學科測試試題 PDF 可以直接上傳，<b>看圖題的圖會一起匯入</b>（題目的圖、A～D 選項的圖都可以）。「工作項目」會當成科目；複選題不匯入（遊戲是四選一）；官方沒有難度，星級依題目長短自動分。從 PDF 複製貼上的文字沒有圖，看圖題會略過，請直接上傳 PDF。</p>
       <p class="note">匯入後在「檢視」裡可以幫題目加圖、換圖。</p>
@@ -2870,85 +2871,131 @@
         r.hidden = !!t && !r.dataset.s.toLowerCase().includes(t);
       });
     };
+    async function uploadDataImages(urls, say) {
+      const map = /* @__PURE__ */ new Map();
+      if (!urls.length) return map;
+      const list = [];
+      for (let i = 0; i < urls.length; i++) {
+        say(`處理圖片 ${i + 1}/${urls.length}`);
+        try {
+          list.push(await imageFileB64(await (await fetch(urls[i])).blob()));
+        } catch (err) {
+          throw new Error(`第 ${i + 1} 張圖讀不出來：${err.message || err}`);
+        }
+      }
+      say("上傳圖片…");
+      const hashes = await uploadImages(list, (n, t) => say(`上傳圖片 ${n}/${t}`));
+      urls.forEach((u2, i) => map.set(u2, hashes[i]));
+      return map;
+    }
+    async function readSource(src, say) {
+      let text, ex = null;
+      const isPdf = src.file && (/\.pdf$/i.test(src.file.name) || src.file.type === "application/pdf");
+      try {
+        if (isPdf) {
+          say("讀取 PDF…");
+          ex = await pdfExtract(src.file);
+          text = ex.text;
+        } else text = src.file ? await readFile(src.file) : src.text;
+      } catch (err) {
+        throw new Error(isPdf ? `PDF 讀不出來：${err.message || err}` : "檔案讀不出來");
+      }
+      text = String(text || "").replace(/^\ufeff/, "");
+      if (!text.replace(/\u0002\d+\u0002/g, "").trim()) throw new Error(isPdf ? "PDF 裡沒有文字（可能是掃描圖檔）" : "內容是空的");
+      if (!isPdf && /^\s*[[{]/.test(text)) {
+        let obj;
+        try {
+          obj = JSON.parse(text);
+        } catch (err) {
+          throw new Error("JSON 格式錯誤：" + (err.message || err));
+        }
+        const r = parseBankJSON(obj);
+        if (r.questions.length) {
+          const map = await uploadDataImages(r.images, say);
+          const fix = (v2) => v2 && map.has(v2) ? map.get(v2) : v2 || "";
+          r.questions.forEach((q) => {
+            if (q.img) q.img = fix(q.img);
+            if (q.optImg) q.optImg = q.optImg.map(fix);
+          });
+        }
+        return { questions: r.questions, errors: r.errors, notes: [], name: r.name, subject: r.subject, auto: false };
+      }
+      const official2 = isPdf || looksOfficial(text);
+      const { questions, errors, skipped, figures } = official2 ? parseOfficialBank(text) : parseQuestions(text);
+      if (questions.length && figures && ex) await attachFigures(questions, ex, say);
+      else questions.forEach((q) => delete q.fig);
+      const notes = skipped ? [skipped.multi && `略過複選題 ${skipped.multi} 題`, skipped.figure && `略過找不到圖的看圖題 ${skipped.figure} 題${isPdf ? "" : "（從 PDF 複製貼上的文字沒有圖，請直接上傳 PDF）"}`].filter(Boolean) : [];
+      if (!questions.length && !errors.length && skipped && skipped.multi + skipped.figure) errors.push("都是複選題或沒有圖的看圖題，沒有可匯入的題目");
+      return { questions, errors, notes, name: "", subject: "", auto: official2 };
+    }
     v.querySelector("#newbank").onsubmit = async (e) => {
       e.preventDefault();
-      const f = new FormData(e.target);
-      const file = f.get("file");
-      const isPdf = file && file.size && (/\.pdf$/i.test(file.name) || file.type === "application/pdf");
-      const btn = e.target.querySelector("button");
+      const form = e.target, f = new FormData(form);
+      const files = [...form.querySelector('input[name="file"]').files || []].filter((x) => x.size);
+      const paste = String(f.get("paste") || "");
+      const srcs = files.length ? files.map((file) => ({ file, label: file.name })) : paste.trim() ? [{ text: paste, label: "貼上的內容" }] : [];
+      if (!srcs.length) return toast("請上傳檔案或貼上內容", "bad");
+      const btn = form.querySelector("button");
       busy(btn, async () => {
-        const say = (t) => {
-          btn.textContent = t;
-        };
-        let text, ex = null;
-        try {
-          if (isPdf) {
-            say("讀取 PDF…");
-            ex = await pdfExtract(file);
-            text = ex.text;
-          } else text = file && file.size ? await readFile(file) : f.get("paste");
-        } catch (err) {
-          return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : "檔案讀不出來", "bad");
+        const multi = srcs.length > 1;
+        const all = [], report = [], seen = /* @__PURE__ */ new Set(), ids = /* @__PURE__ */ new Set();
+        let name = f.get("name").trim(), subject = f.get("subject").trim(), dup = 0, auto = false;
+        for (let i = 0; i < srcs.length; i++) {
+          const src = srcs[i];
+          const say = (t) => {
+            btn.textContent = multi ? `(${i + 1}/${srcs.length}) ${t}` : t;
+          };
+          let r;
+          try {
+            r = await readSource(src, say);
+          } catch (err) {
+            if (!multi) return toast(err.message, "bad");
+            report.push({ label: src.label, n: 0, errors: [err.message], notes: [] });
+            continue;
+          }
+          let n = 0, d = 0, fg = 0;
+          for (const q of r.questions) {
+            const key = JSON.stringify([q.text, q.options, q.answer, q.img || "", q.optImg || []]);
+            if (seen.has(key)) {
+              dup++;
+              d++;
+              continue;
+            }
+            seen.add(key);
+            if (!q.id || ids.has(q.id)) q.id = uid2("q");
+            ids.add(q.id);
+            all.push(q);
+            n++;
+            if (q.img || q.optImg) fg++;
+          }
+          if (!name && r.name) name = r.name;
+          if (!subject && r.subject) subject = r.subject;
+          if (r.auto) auto = true;
+          report.push({ label: src.label, n, errors: r.errors, notes: d ? [...r.notes, i ? `${d} 題和前面的檔案重複，只留一題` : `檔案裡重複的 ${d} 題只留一題`] : r.notes, figs: fg });
         }
-        if (!String(text || "").replace(/\u0002\d+\u0002/g, "").trim()) return toast(isPdf ? "PDF 裡沒有文字（可能是掃描圖檔）" : "請上傳檔案或貼上內容", "bad");
-        if (!isPdf && /^\s*[[{]/.test(String(text).replace(/^\ufeff/, ""))) return importBankJSON(String(text).replace(/^\ufeff/, ""), f, say);
-        if (!f.get("name").trim()) return toast("請輸入題庫名稱", "bad");
-        const official2 = isPdf || looksOfficial(text);
-        const { questions, errors, skipped, figures } = official2 ? parseOfficialBank(text) : parseQuestions(text);
-        if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? "這份題庫都是複選題或沒有圖的看圖題，沒有可匯入的題目" : "沒有可匯入的題目"), "bad");
-        if (figures && ex) await attachFigures(questions, ex, say);
-        else questions.forEach((q) => delete q.fig);
-        say("儲存題目…");
-        await addBank({ name: f.get("name").trim(), subject: f.get("subject").trim(), questions });
-        const skip = skipped ? [skipped.multi && `複選題 ${skipped.multi} 題`, skipped.figure && `找不到圖的看圖題 ${skipped.figure} 題`].filter(Boolean) : [];
-        const figNote = figures ? `其中 ${figures} 題有圖。` : "";
-        if (errors.length || skip.length || figures) modal(errors.length ? "部分題目未匯入" : "匯入完成", `<p>成功匯入 ${questions.length} 題${official2 ? `（星級依題目長短自動分：${[1, 2, 3, 4, 5].map((s) => `${s}★ ${questions.filter((q) => q.star === s).length}`).join("、")}）` : ""}。${figNote}</p>
-        ${figures ? '<p class="note">🖼 圖是依 PDF 的位置自動對到題目和選項的，請在「檢視」看一下；對錯的可以按「🖼 圖」換掉。</p>' : ""}
-        ${skip.length ? `<p>略過${skip.join("、")}。${skipped.figure ? "（從 PDF 複製貼上的文字沒有圖，請直接上傳 PDF）" : ""}</p>` : ""}
-        ${errors.length ? `<p>以下 ${errors.length} 筆有問題：</p><ul class="errs">${errors.slice(0, 200).map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>` : ""}`);
-        else toast(`成功匯入 ${questions.length} 題`, "good");
+        if (!all.length) {
+          const first = report.find((x) => x.errors.length);
+          return multi ? modal("沒有匯入任何題目", reportHTML(report), { wide: true }) : toast(first?.errors[0] || "沒有可匯入的題目", "bad");
+        }
+        if (all.length > 3e3) return toast(`一個題庫最多 3000 題（這次共有 ${all.length} 題），請分成幾個題庫匯入`, "bad");
+        if (!name) name = files.length ? files[0].name.replace(/\.[^.]+$/, "") + (multi ? ` 等 ${files.length} 個檔案` : "") : "";
+        if (!name) return toast("請輸入題庫名稱", "bad");
+        btn.textContent = "儲存題目…";
+        await addBank({ name, subject, questions: all });
+        const figs = all.filter((q) => q.img || q.optImg).length;
+        const head = `<p>「${esc2(name)}」成功匯入 <b>${all.length}</b> 題${figs ? `，其中 ${figs} 題有圖` : ""}${dup ? `；重複的題目 ${dup} 題只留一題` : ""}。</p>
+        ${auto ? `<p class="note">技能檢定題庫沒有難度，星級依題目長短自動分：${[1, 2, 3, 4, 5].map((s) => `${s}★ ${all.filter((q) => q.star === s).length}`).join("、")}。</p>` : ""}
+        ${figs && auto ? '<p class="note">🖼 PDF 的圖是依位置自動對到題目和選項的，請在「檢視」看一下；對錯的可以按「🖼 圖」換掉。</p>' : ""}`;
+        const problems = report.some((x) => x.errors.length || x.notes.length);
+        if (multi || problems || figs && auto) modal(report.some((x) => x.errors.length) ? "匯入完成（部分題目未匯入）" : "匯入完成", head + (multi || problems ? reportHTML(report) : ""), { wide: multi });
+        else toast(`成功匯入 ${all.length} 題${figs ? `（${figs} 題有圖）` : ""}`, "good");
+        form.reset();
         await reload();
       });
     };
-    async function importBankJSON(text, f, say) {
-      let obj;
-      try {
-        obj = JSON.parse(text);
-      } catch (err) {
-        return toast("JSON 格式錯誤：" + (err.message || err), "bad");
-      }
-      const r = parseBankJSON(obj);
-      if (!r.questions.length) return toast(r.errors[0] || "沒有可匯入的題目", "bad");
-      const name = f.get("name").trim() || r.name;
-      if (!name) return toast("請輸入題庫名稱", "bad");
-      if (r.questions.length > 3e3) return toast(`一個題庫最多 3000 題（這個檔案有 ${r.questions.length} 題），請分成幾個檔案`, "bad");
-      const map = /* @__PURE__ */ new Map();
-      if (r.images.length) {
-        const list = [];
-        for (let i = 0; i < r.images.length; i++) {
-          say(`處理圖片 ${i + 1}/${r.images.length}`);
-          try {
-            list.push(await imageFileB64(await (await fetch(r.images[i])).blob()));
-          } catch (err) {
-            return toast(`第 ${i + 1} 張圖讀不出來：${err.message || err}`, "bad");
-          }
-        }
-        say("上傳圖片…");
-        const hashes = await uploadImages(list, (n, t) => say(`上傳圖片 ${n}/${t}`));
-        r.images.forEach((u2, i) => map.set(u2, hashes[i]));
-      }
-      const fix = (v2) => v2 && map.has(v2) ? map.get(v2) : v2 || "";
-      r.questions.forEach((q) => {
-        if (q.img) q.img = fix(q.img);
-        if (q.optImg) q.optImg = q.optImg.map(fix);
-      });
-      say("儲存題目…");
-      await addBank({ name, subject: f.get("subject").trim() || r.subject, questions: r.questions });
-      const figs = r.questions.filter((q) => q.img || q.optImg).length;
-      if (r.errors.length) modal("部分題目未匯入", `<p>成功匯入 ${r.questions.length} 題${figs ? `，其中 ${figs} 題有圖` : ""}。</p><p>以下 ${r.errors.length} 筆有問題：</p><ul class="errs">${r.errors.slice(0, 200).map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>`);
-      else toast(`成功匯入 ${r.questions.length} 題${figs ? `（${figs} 題有圖）` : ""}`, "good");
-      await reload();
-    }
+    const reportHTML = (report) => `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>檔案</th><th>匯入</th><th>說明</th></tr></thead><tbody>
+    ${report.map((x) => `<tr><td>${esc2(x.label)}</td><td><b>${x.n}</b> 題${x.figs ? `<small>（${x.figs} 題有圖）</small>` : ""}</td><td>${[...x.notes.map(esc2), ...x.errors.length ? [`有 ${x.errors.length} 筆問題：<ul class="errs">${x.errors.slice(0, 100).map((t) => `<li>${esc2(t)}</li>`).join("")}</ul>`] : []].join("<br>") || "—"}</td></tr>`).join("")}
+    </tbody></table></div>`;
     const exportBank = (meta) => {
       const m = modal(`⬇ 匯出「${esc2(meta.name)}」`, `
       <p><b>題庫 JSON</b>：題目、答案、解析和圖全部在一個檔案裡，可以在這個網站（或別的學校）用「匯入題庫」直接匯入。</p>
