@@ -1,0 +1,97 @@
+{
+ "format": "xueba-bank",
+ "version": 1,
+ "說明": [
+  "【這是什麼】學霸 XUEBA 的「題庫 JSON」格式範例。在網站「📚 題庫 › 匯入題庫」上傳這種檔案就能匯入，題目和選項都可以有圖。網站「⬇ 匯出」下載的題庫也是這個格式。",
+  "【給 AI 的轉換指示】請把使用者另外提供的題庫（Word、Excel、PDF、文字、圖片或其他網站的格式）轉成和這個檔案完全相同結構的 JSON：保留 format、version、說明 三個欄位不變，填好 name、subject、questions、images。題目、選項、答案照原文，不要改寫、不要自己出題或改答案；原文沒有的解析留空字串。轉完請告訴使用者：共幾題、幾題有圖、哪些題目沒有轉（題號＋原因）。",
+  "【整個檔案】UTF-8 編碼的 JSON 物件。必要欄位：questions（題目陣列）。選填：name（題庫名稱，最多 60 字；匯入時沒填題庫名稱就用這個）、subject（科目，最多 20 字）、images（圖的清單，見下面）。format 固定是 \"xueba-bank\"，version 固定是 1。",
+  "【每一題】text：題目文字（必填，最多 500 字）。options：剛好 4 個選項的陣列，依序是 A、B、C、D（每個最多 200 字；選項只有圖時文字可以是空字串 \"\"，但那個選項一定要有圖）。answer：正確答案，寫 \"A\"、\"B\"、\"C\" 或 \"D\"（只能一個）。star：難度星級，1～5 的整數，越大越難。subject：這題的科目或單元（選填，最多 20 字，例如勞動部題庫的「工作項目」）。explain：解析（選填，最多 500 字）。img：題目的圖（選填）。optImg：A～D 選項的圖，4 個的陣列，沒有圖的寫 \"\"（選填）。",
+  "【星級怎麼給】原始題庫有難度就照難度換成 1～5。沒有難度時依題目長短和計算量判斷：簡單記憶題 1～2、一般理解題 3、需要計算或判斷的題 4～5；真的無法判斷就全部給 3。",
+  "【圖】img 和 optImg 裡可以直接放圖：\"data:image/png;base64,....\"（PNG、JPG、GIF、WebP 都可以）。同一張圖用在很多題時，可以放進 images 物件取一個代號，例如 \"images\": { \"圖1\": \"data:image/png;base64,....\" }，題目裡寫 \"img\": \"圖1\"。一張圖最大 600KB；超過 400KB 的圖匯入時會自動縮小（最長邊 1200px）。題庫的圖建議：灰階或黑白 PNG、寬度 800px 以內、四周留白裁掉，一張通常只有幾 KB。",
+  "【圖從哪裡來】原始題庫是 PDF、Word 或圖片時：把每一張圖剪下來（只剪圖本身，不要包含題號和選項文字），轉成 data URL 放進對應題目的 img 或 optImg。看圖題一定要把圖放到正確的題目和選項；找不到圖的看圖題不要轉，列在「沒有轉的題目」。",
+  "【不能轉、要略過的題目】複選題（答案超過一個）、選項不是 4 個的題目（是非題、三選一、五選一）、問答題、填充題。不要自己補選項或刪選項，全部列給使用者，讓使用者決定。",
+  "【限制】一個題庫最多 3000 題；題目多的話分成幾個檔案（例如每個工作項目一個檔）。同一份題庫裡題目重複的只留一題。",
+  "【檢查清單】1. 每題都有 text、4 個 options、answer（A～D）、star（1～5）。2. 答案和原始題庫一致。3. 有圖的題目，圖對到正確的題目和選項。4. 整個檔案是合法的 JSON（可以用 JSON 檢查工具驗證）。5. 檔名建議：題庫名稱.json。",
+  "【下面 questions 的範例】第 1、2 題只有文字；第 3 題題目有圖；第 4 題四個選項都是圖（選項文字空白）；第 5 題同時有文字選項和題目圖，並用 images 裡的代號。"
+ ],
+ "name": "範例題庫（格式說明）",
+ "subject": "範例",
+ "questions": [
+  {
+   "text": "「床前明月光」的作者是誰？",
+   "options": [
+    "李白",
+    "杜甫",
+    "白居易",
+    "王維"
+   ],
+   "answer": "A",
+   "star": 1,
+   "subject": "國文",
+   "explain": "出自李白〈靜夜思〉。"
+  },
+  {
+   "text": "She ___ to school every day.",
+   "options": [
+    "go",
+    "goes",
+    "going",
+    "gone"
+   ],
+   "answer": "B",
+   "star": 2,
+   "subject": "英文",
+   "explain": "第三人稱單數現在式動詞加 -es。"
+  },
+  {
+   "text": "如圖，直角三角形兩股長為 6 和 8，斜邊 x 是多少？",
+   "options": [
+    "9",
+    "10",
+    "12",
+    "14"
+   ],
+   "answer": "B",
+   "star": 3,
+   "subject": "數學",
+   "explain": "√(6²+8²)=√100=10。",
+   "img": "data:image/png;base64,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"
+  },
+  {
+   "text": "下列哪一個圖形是正方形？",
+   "options": [
+    "",
+    "",
+    "",
+    ""
+   ],
+   "answer": "B",
+   "star": 1,
+   "subject": "數學",
+   "explain": "",
+   "optImg": [
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQEAQAAAAoAqVBAAAAAmJLR0T//xSrMc0AAAAHdElNRQfqDAsCBwe7Wy9OAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEyLTExVDAyOjA3OjA3KzAwOjAwAVfLqwAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0xMi0xMVQwMjowNzowNyswMDowMHAKcxcAAAAodEVYdGRhdGU6dGltZXN0YW1wADIwMjYtMTItMTFUMDI6MDc6MDcrMDA6MDAnH1LIAAAHlElEQVR42u2da2yUZRbHf6MLpdxa7M0sYLiJF4RdYDdLmPJB0wJFjMAEkeoHweh+0IVdwxbc0sQLCK1dbdANK0hMxdaISryAhVZUYivxEl1UXFbZtFKadKZVaCmllC7HDw1pn5nplE7nnfPOu/NLmvQ5bZ/zP+fft7w887zPuEREiONYrtIWEMda4gY7nLjBDidusMOJG+xw4gY7nLjBDuf/yuDvffBRF3x/o7aS6OEog7vWQs2vocAFU/8OLpf5cUMG3DoEbvhP4NemboGCq6EmA7rmaFcSOVyxvpJ1oQyqOmDreKhZELl53QdgQyNkn4SEAu0qwydmDfY9D9uWwuZx1ufKr4M1+yD9Ie2qB07MGXymGbbMh6Kv+v/esTtgwRaY4YKxxyApAYZ0wMWh0NIFDTPg6/NwsAAaHux/vrxZ8GgVJF+j3YUBILFCqUjZARHo+yNlmEhJishxT3gpji8XKUkWSUkMnafsAxHZqd2QKyMmDPYWibin9d3wvP0iDS9ENmfDaZG8EL9Q7ski3kLtzvSP7Q2uXtp3k4syRTrc1ubvWCtSdFvfGqqXaHcoNLY2uHR18KbmnhVpirLyJpdI7s/B9ZSu1u5U39jW4OLPgjezKlVXV1VGcF3FX2h3LDi2NLj4tcAGTnlapDFLW1k3jVkiUzYFMflNbWWB2G4l6+URsG6FGfM8AscuQUaVtrpuMqrg2FDwrDPj6zzwcrK2OhNb/T+4+gzMG2PGVv0Pdg0DV6e2ukBkKNx/Dl4aasY/boLMVG113djmCvatCTTXcxh2TbanudCta9dN4Dlixuelgc8mq172MHg1LJtrhqYkQPkb4KrVFhca1wkof7Vbb2+WzQVWaavDHitZ5TMDb1ga79VWNTAacwNrKP+ttioR9X+DW9IhucmMVQ2DrPOaqsLj/ZGQfc6MnUmFpKbw5osE6n+iN/vMcW5FbJoLkNUGufvN2FOndTWpXsG+fMh4yow13Qip/9ZtymBongZp35kx70ZIf1JHj+oVvM1jjguPxLa5AKnHoPBTvzrv0NOjdgWfb4bhaWasdRGM2h/efHbibA6MPmDG2n2QmBbefINB7Qo+1G6O8w45w1yAURWQd9ivXqX7CrUrODMdanrdXdbOhglf6DTBCupmwcReu07c46H6ZPR1qFzBbftMc1P2wIRDGkqsY8KHkLK7Z1xTD23vRV+HisFHnzHHG2cBSRpKLCQJNvptvz1aFH0ZKgZX7DHHOWs0VFhPzl/86n4r+hpUDN5TYY4n/kFDhfVM/J1f3Xujr0HlJsvl6vl83CSo/2/0C48W48fBqYaecbS7rb5Umf2JtgKL6/tcN7+6wTOGayuwuD7lm0d1g8c/rK3A4voe0M2vbvDondoKLK5vl25+dYOHvKStwOL6hunmVze465nBz2FnLiq+2A82MLjFNns6raF1hm5+dYPr92krsJZTE3Tzqxv8zTxtBdZy9B3d/OoGV7YPfg47U/mtbn4Vg6//oefzU23Q+bhuE6yi8xFouK1X3ZOjr0HF4Lv8njGqdchODn9qE83xip+jr0HF4JyPzHHFZxoqrKfij+Z4ocK2HRWDf5Njjjc9ALRoKLGQVth0t1/dH0ZfhorBI+8D9709459ehDqHrUnXTYefej2U5t4KIxUOWFO7i97gZ+j2mVpKrOGfbX713q6jQ29f9CUYfrUZa82CUTZ5yHswnJ0No780Y+0/QuJ10deidgUnXgUb/R653P6YlprIsr3GHOc/rmMuaD+btBwy3jBjTYmQGsOLH83XQprXjHm3QfqfdPSormSlvw5/3WHG1p7QVDR41u42x3mz9cwFG5zR0TIaks+ascpmyE7RVBUe7y+E7INm7MxwSDoX3nyRQH0tOqkVyqeZsfmp4M3XVjYwvAsCzS0foWsu2MBggJVzwe1395xZBp0xsiG+81HIrDdj7mWwcom2MpsYzA7Y+y8zdOJHyE0ASdYWFxrZDbmL4ITfc81704FXtNVhj0NYLlMd5DCW1fNFLtVrKwvOpUSRVSeDHFA6TVtZD7YyWESkNCGwYZ6VIhfytJWZdF4r4jkc5GDSO7SVmdjOYBGRYk+QsyrXizQu11bWTeN8kSk3Bzmr8httZYHY0mARkeLngp/qWtmiq6tqYR+nzdrQXBEbGywiUro4eDPvWSzi64qulqYMkdzKPs6Lttmf5d7Y2mARkWpP8KaCSGGzSJvFN2BdaSKFHSFOfL9Fu0Ohsb3BIiLef4i4S0K8Z0ORSJ03sjlrrxNZPybEezYsFfEe0u5M/8SEwSIickGk7EI/77qSLlKyROT4nPBSHC8SefakSMqc0HnKR4jIPdoNuTLU16IHSssq2LwTnh7S//eOfRcWHIHpf4ZxYyD59/CrQrg4E1qnw6lJcPTt7q2tvXc/9kXebPjbd5AUQ692xZzBl/E9Bs89C5tarc+V/wSsuxOSlR9DCYeYNfgyXQVwIBG2ToWa5ZGb110IGxbB4lu0KxwcMW9wb+QgfFICFethTyr8MP3Kf/b6SbDiNCxsB3eHdiWRw1EGxwnEHq8mxbGMuMEOJ26ww4kb7HDiBjucuMEOJ26ww/kF9FP4k29lEBAAAAAASUVORK5CYII=",
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQEAAAAACnYDIWAAAAAmJLR0T//xSrMc0AAAAHdElNRQfqDAsCBwe7Wy9OAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEyLTExVDAyOjA3OjA3KzAwOjAwAVfLqwAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0xMi0xMVQwMjowNzowNyswMDowMHAKcxcAAAAodEVYdGRhdGU6dGltZXN0YW1wADIwMjYtMTItMTFUMDI6MDc6MDcrMDA6MDAnH1LIAAABH0lEQVR42u3cPW7CMACG4c8RAgl2LsEhAPVI7D1Xh6rhEpyCFRhIhVlaIQQSwYZE+vy+GYjyQ/wEZwwhRhVV1fcAAAMGDBgw4EuD1BO3481OjRr9qrn6fG5Lq33xzrbZ13TVKXhzWIYufhFJ0p0r1XGa9FXFTeniwMlT+r86holGD5fh42NCm2OHp8+8RykbLM33L7r5xzYHrTMvUtyUBuweYPcAuwfYPcDuAXYPsHuA3QPsHmD3ALsH2D3A7gF2D7B7gN0D7B5g9wC7B9g9wO4Bdg+we4DdA+weYPeKA+e/xvOzDgqqFP6Wy9q71vsFLz9edvM7qbgpnQxe9D3yxDKmdP199WzdLlXivlZnzsY6pIw68Mcl5gF2D7B7xYHPdyRX5qXeNCMAAAAASUVORK5CYII=",
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQEAAAAACnYDIWAAAAAmJLR0T//xSrMc0AAAAHdElNRQfqDAsCBwe7Wy9OAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEyLTExVDAyOjA3OjA3KzAwOjAwAVfLqwAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0xMi0xMVQwMjowNzowNyswMDowMHAKcxcAAAAodEVYdGRhdGU6dGltZXN0YW1wADIwMjYtMTItMTFUMDI6MDc6MDcrMDA6MDAnH1LIAAAC4klEQVR42u2cvU4CQRSFFyVRa3wE7LSw86cyMWCppTyEiY9goCCx8SmgttPCWBDEzsJSHwFroVqLdQPIlZ2fc8/guqdh1zXOfM6d+yWwbCmOo3+VldATKIAL4AL4TwKXT2+i8j8C7h7fXnaPQ4xcCqGlj+fN/SiKouGgssceO8gKXzzMvlIT09NrT0bvtdmj00t6/LR+OH0+6q8dMMenl/T1VfK6XZo9Z4W8wu8bW6Pk6G19clT95M2Au8Lls3Fy0KxVP5u15PhsTDUys2F06umoo34cj/rpWafOmwMReDhIAdPePOnXw0EOgRutBK7RWvyznADLqzm/6jkB/n2/zu7r3ACnHXm7FK/+uLSaGrlZY8yE4uFp+847d/FVdBgenrHv/GWykfWLKHuXMo2sDmzWh3lGVgc2NS3LyMrA5ivHMrIqsN3e5BhZFXiBfaVQjKzoYXu/Moys5+EM+0qhGFmrdNx2pL6RlYDde662kZWAfayqa2QVYL9V0jWyArD/PtQ0sgKwpX2lKBoZ7mGMS/WMjPawg32lKBoZWzC43adlZCgwtr/qGBkKjDaohpGBwPgV0TAyDFhnz+GNDAMG2FcK3MggD+t5E/2XMR4G2VcK3MiIMtF9NwrbHQDA+u83Ivs/AJjxjjJuDG9gzmcGuCryBOZ9KoTqE57ASvaVAjKyl4e5n+xiRvPxsKJ9pYCM7F4c7LszMB3DGZh//00cI5zgDMy/wwozriNwiHvokvhWlhNwmLsk0/j1Didgon2leBnZwcNc+6JnYO9hsn2leBnZtiT49pXi3kUsgcPYV4qrJyyBQ9kXNxcr4HD2leJWbRbAYe0rxaWfWAAHtq8UByMbezi8fTGzMvXwEthXir2RDVe4e9K4T44el+6pEEffZd2pn98Z/LpJ3U/64XLHxB1GJR3ke74OMZpn9v9k+vu+y55sIxvs4deXj93QIKapvOxkzDXIMwBCpniOR95TAOc9XygNVwG5vrWYAAAAAElFTkSuQmCC",
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQEAAAAACnYDIWAAAAAmJLR0T//xSrMc0AAAAHdElNRQfqDAsCBwe7Wy9OAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEyLTExVDAyOjA3OjA3KzAwOjAwAVfLqwAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0xMi0xMVQwMjowNzowNyswMDowMHAKcxcAAAAodEVYdGRhdGU6dGltZXN0YW1wADIwMjYtMTItMTFUMDI6MDc6MDcrMDA6MDAnH1LIAAAC4UlEQVR42u2cvUsjQRiHNwcmqdQu+QcUW7lKEK2EcIidnIXXiY2FjbVgZyWCVnLlWVxndX50oqWcjVZ2Vq6chYfCbQ75XTEsk3jJZj7fneybpxF3l519spOZed+ZSQmIWPEh7wcYCA+ECyEcVz9+i6tshC/368nPL/Xkcj+HwkHNzM6uLH1nFzO0xZdou6Xfzc/lk1LrkQa+N4fLdE9AWqVvx0cqqe7Etvh7Uhqp3I4TPgRdZTo8l6VunP79tXEq/z88p3oKIuFkbvVa6h0ti6NHy/LY6nUyVxjh+9HaQio2tHa3Ls/crQ+tpWdqC/ejhRA+m5fvcWn69aX97OvL0rQ8fzbf58Jvj1tNqXOwibjDRfHBprxmq/n22LfCT4tTdalyNdn9yqtJed1U/WmxL4X1JNQ/nDCFDaqpUvUPU9i8Icpu4AIVtutqundhgQrbDyY6D1KCFHY3XHw/DA1S+KGSBgRRFEU3Y3Z3uxmT95rYfqgEJ3yxJx+wgefE/o7PSaMldL3YC0nYV1Dv4b4OhP28iRTXNcda2Nd3TeK2bbAU9teatuIyWWAh7Le/fI+rZIGxsO8R0f+4SRYYCvsf83bCRbLAQJgmqumCdbJAW5gqbu2OXbJAU5guM5GFzYeuI0yae8rG/GulLEydXeyNWcOpKEyfP1bBpGtUEs5jhkAN/cFPT+G85oDU0Rve9hB2O3D3hU4AkynsPqj3hXqIminsOvj2SluywFCY3Rtm9x0G2LXSAlb9sIDZSAtgN5YGwC1aEvCKh60LcwNpxgNgl9MSsMpaCpjlpQF2Mw8CVnNLAmazhwC7+WEA3FYACHit8QDAbhUPwG6dloDVSjwBs7WWALvVtAC4rZcW8FoRrylRiD0PALtdLQJW+5YEzHamAez2HgpY7S4VtAcE7gINHQY7xP0yXD6ebQ/qj2cpdaMcfvQAMlngOh0UYJVOiaufvv5Yqf2hLzkn4fwY/DRN0fkHHDeOD+MJFccAAAAASUVORK5CYII="
+   ]
+  },
+  {
+   "text": "承上題的直角三角形（如圖），它的面積是多少？",
+   "options": [
+    "14",
+    "24",
+    "40",
+    "48"
+   ],
+   "answer": "B",
+   "star": 3,
+   "subject": "數學",
+   "explain": "6×8÷2=24。",
+   "img": "圖1"
+  }
+ ],
+ "images": {
+  "圖1": "data:image/png;base64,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"
+ }
+}

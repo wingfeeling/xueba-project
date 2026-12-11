@@ -103,6 +103,10 @@ async function publicRoute(method, parts, body, env, store) {
     forgetSessions();
     return { ok: true, username: acc.username };
   }
+  if (M === 'GET public/schools') {   // 登入頁的學校下拉選單：只給代碼和校名（停用的學校不列出）
+    const rows = await store.query('schools', [], 2000);
+    return { schools: rows.filter(x => !x.disabled).map(x => ({ code: x.id, name: x.name || x.id })).sort((x, y) => x.name.localeCompare(y.name, 'zh-Hant')) };
+  }
   if (M === 'POST auth/login') {
     const school = str(body.school, 16).toLowerCase(), username = str(body.username, 32).toLowerCase();
     const password = String(body.password ?? '');
@@ -184,6 +188,22 @@ function cleanRoomFormula(f) {
   if (!out.atkSubjects.length) bad('請至少勾選一個攻擊力科目');
   if (!out.defSubjects.length) bad('請至少勾選一個防禦力科目');
   return out;
+}
+/** 教室自訂的每回合答題秒數（10～300 秒）；空白或沒有填 = 用學校的設定，回傳 null */
+function cleanTurnSeconds(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n < 10 || n > 300) bad('每回合答題時間需在 10～300 秒');
+  return n;
+}
+/** 教室使用的題庫：檢查都是自己學校的，回傳 { ids, names } */
+async function roomBanks(store, me, bankIds) {
+  const ids = [...new Set((Array.isArray(bankIds) ? bankIds : [bankIds]).map(x => str(x, 60)).filter(Boolean))].slice(0, 20);
+  if (!ids.length) bad('請至少選一個題庫');
+  const banks = await store.getMany('banks', ids);
+  const list = ids.map(id => sameSchool(me, banks.get(id)) ? { id, ...banks.get(id) } : null);
+  if (list.some(x => !x)) bad('找不到選擇的題庫');
+  return { ids, names: list.map(x => x.name) };
 }
 /** 學生只拿得到和規則有關的設定，看不到數值公式 */
 const publicSettings = s => ({ turnSeconds: s.turnSeconds, revealSeconds: s.revealSeconds, handSize: s.handSize, classes: [], subjects: [] });
@@ -404,6 +424,10 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
         const rows = await store.query('rooms', [['name', '>=', s], ['name', '<=', s + HIGH], ['schoolId', '==', sid]], 20);
         return { rooms: rows.map(roomOut) };
       }
+      if (q.get('list')) {   // 大廳：列出這間學校所有老師建立的教室（學生也可以看）
+        const rows = await store.query('rooms', [['schoolId', '==', sid]], 1000);
+        return { rooms: rows.map(roomOut).sort((x, y) => x.name.localeCompare(y.name, 'zh-Hant') || x.code.localeCompare(y.code)) };
+      }
       staffOnly(me);
       const rows = me.role === 'admin' && q.get('all') ? await store.query('rooms', [['schoolId', '==', sid]], 1000) : await store.query('rooms', [['ownerId', '==', me.uid]], 300);
       return { rooms: rows.map(roomOut).sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0)) };
@@ -434,18 +458,31 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       staffOnly(me);
       const name = str(body.name, 30);
       if (!name) bad('請輸入教室名稱');
-      const ids = [...new Set((Array.isArray(body.bankIds) ? body.bankIds : [body.bankId]).map(x => str(x, 60)).filter(Boolean))].slice(0, 20);
-      if (!ids.length) bad('請至少選一個題庫');
-      const banks = await store.getMany('banks', ids);
-      const list = ids.map(id => sameSchool(me, banks.get(id)) ? { id, ...banks.get(id) } : null);
-      if (list.some(x => !x)) bad('找不到選擇的題庫');
+      const turnSeconds = cleanTurnSeconds(body.turnSeconds);
+      const formula = cleanRoomFormula(body.formula);
+      const { ids, names } = await roomBanks(store, me, Array.isArray(body.bankIds) ? body.bankIds : [body.bankId]);
       for (let i = 0; i < 8; i++) {
         const code = String(100000 + Math.floor(Math.random() * 900000));
-        const room = { schoolId: sid, code, name, bankIds: ids, bankNames: list.map(x => x.name), ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), formula: cleanRoomFormula(body.formula) };
+        const room = { schoolId: sid, code, name, bankIds: ids, bankNames: names, ownerId: me.uid, ownerName: me.name, createdAt: Date.now(), formula, turnSeconds };
         try { await store.set(`rooms/${code}`, room, { mustNotExist: true }); return { room: roomOut({ id: code, ...room }) }; }
         catch (e) { if (!(e instanceof ConflictError)) throw e; }
       }
       throw new Error('產生教室編號失敗，請再試一次');
+    }
+    case 'PUT rooms/:': {   // 編輯教室：名稱、題庫、數值科目、每回合答題時間（只改有送來的欄位）
+      staffOnly(me);
+      const code = str(b, 6);
+      const room = await store.get(`rooms/${code}`);
+      if (!sameSchool(me, room)) notFound('找不到這個教室');
+      if (!canEdit(me, room)) deny('只能修改自己建立的教室');
+      const patch = {};
+      if (body.name !== undefined) { patch.name = str(body.name, 30); if (!patch.name) bad('請輸入教室名稱'); }
+      if (body.turnSeconds !== undefined) patch.turnSeconds = cleanTurnSeconds(body.turnSeconds);
+      if (body.formula !== undefined) patch.formula = cleanRoomFormula(body.formula);
+      if (body.bankIds !== undefined) { const { ids, names } = await roomBanks(store, me, body.bankIds); patch.bankIds = ids; patch.bankNames = names; delete room.bankId; }
+      const next = { ...room, ...patch };
+      await store.set(`rooms/${code}`, next);
+      return { room: roomOut({ id: code, ...next }) };
     }
     case 'PUT rooms/:/formula': {   // 老師改自己教室的數值科目（formula = null 表示改回學校設定）
       staffOnly(me);
@@ -889,7 +926,7 @@ const libOut = x => ({ id: x.id, name: x.name, subject: x.subject || '', note: x
 const bankIdsOf = r => (Array.isArray(r.bankIds) && r.bankIds.length ? r.bankIds : r.bankId ? [r.bankId] : []);
 const roomOut = r => ({
   id: r.id, code: r.code || r.id, name: r.name, bankIds: bankIdsOf(r), bankName: (r.bankNames || [r.bankName || '']).filter(Boolean).join('、'),
-  ownerId: r.ownerId, ownerName: r.ownerName || '', createdAt: r.createdAt || 0, custom: !!r.formula,
+  ownerId: r.ownerId, ownerName: r.ownerName || '', createdAt: r.createdAt || 0, custom: !!r.formula, turnSeconds: r.turnSeconds || null,
 });
 export const roomForBattle = (code, r) => ({ id: code, code, name: r.name, schoolId: r.schoolId, bankIds: bankIdsOf(r) });
 export const playerOf = me => ({ uid: me.uid, studentNo: me.studentNo, name: me.name, display: me.display, photo: me.photo || '', className: me.className, schoolId: me.schoolId });

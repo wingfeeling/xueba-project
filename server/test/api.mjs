@@ -158,6 +158,39 @@ ok(r.status === 404, '別校找不到這個教室');
 r = await call('GET', 'rooms?q=' + encodeURIComponent('修護'), null, S2);
 ok(r.rooms?.length === 1, '用名稱搜尋教室');
 
+console.log('── 登入頁學校清單、大廳全部教室、編輯教室、答題時間');
+r = await call('GET', 'public/schools');
+ok(r.schools?.some(x => x.code === 'abc' && x.name === 'ABC 高中') && r.schools.every(x => Object.keys(x).sort().join() === 'code,name'), '不用登入就拿得到學校代碼和校名（只有這兩個欄位）');
+r = await call('GET', 'rooms?list=1', null, S2);
+ok(r.rooms?.length === 2 && r.rooms.every(x => x.code && x.name && x.ownerName), '學生在大廳看得到全校所有教室');
+r = await call('GET', 'rooms?list=1', null, X2);
+ok(r.rooms?.length === 0, '別校看不到這間學校的教室');
+r = await call('POST', 'rooms', { name: '快問快答', bankIds: [b1], turnSeconds: 20 }, T);
+const code3 = r.room?.code; ok(code3 && r.room.turnSeconds === 20, '建教室時改這個教室的答題時間');
+r = await call('POST', 'rooms', { name: '太快', bankIds: [b1], turnSeconds: 5 }, T);
+ok(r.status === 400, '答題時間不能少於 10 秒');
+r = await call('PUT', 'rooms/' + code3, { name: '快問快答２', bankIds: [b1, b2], turnSeconds: 45, formula: { atkSubjects: ['國文'], defSubjects: ['數學'], hpSubjects: [] } }, T);
+ok(r.room?.name === '快問快答２' && r.room.bankIds.length === 2 && r.room.turnSeconds === 45 && r.room.custom && r.room.code === code3, '老師編輯教室：名稱、題庫、答題時間、數值科目（編號不變）');
+r = await call('GET', 'rooms/' + code3, null, T);
+ok(r.room?.bank.count === 5 && r.room.bankName === '汽車、機車' && r.room.formula?.atkSubjects[0] === '國文', '編輯後教室的題庫和科目都更新');
+r = await call('PUT', 'rooms/' + code3, { turnSeconds: null }, T);
+ok(r.room && r.room.turnSeconds === null && r.room.name === '快問快答２' && r.room.custom, '答題時間改回學校設定，其他設定不變');
+r = await call('PUT', 'rooms/' + code3, { turnSeconds: 30 }, S1);
+ok(r.status === 403, '學生不能編輯教室');
+r = await call('PUT', 'rooms/' + code3, { turnSeconds: 30 }, X2);
+ok(r.status === 404, '別校找不到這個教室');
+r = await call('PUT', 'rooms/' + code3, { bankIds: [] }, T);
+ok(r.status === 400, '編輯時題庫不能全部不選');
+r = await call('PUT', 'rooms/' + code3, { turnSeconds: 30 }, REG);
+ok(r.room?.turnSeconds === 30, '註冊組可以編輯全校的教室');
+r = await call('POST', 'battle/ai', { roomCode: code3 }, S1);
+const st0 = await new Promise((res, rej) => {
+  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws/battle/${r.battleId}?token=${encodeURIComponent(S1)}`, { headers: { origin: BASE } });
+  ws.on('message', m => { const x = JSON.parse(m); if (x.t === 'state') { ws.close(); res(x); } });
+  ws.on('error', rej); setTimeout(() => rej(new Error('timeout')), 8000);
+});
+ok(st0.view.turnSeconds === 30, '對戰用教室自訂的答題時間（30 秒）');
+
 console.log('── 對戰電腦');
 r = await call('POST', 'battle/ai', { roomCode: code }, S1);
 ok(r.battleId, '開始對戰電腦');
@@ -177,6 +210,7 @@ const st2 = await new Promise((res, rej) => {
   ws.on('message', m => { const x = JSON.parse(m); if (x.t === 'state') { ws.close(); res(x); } });
   ws.on('error', rej); setTimeout(() => rej(new Error('timeout')), 8000);
 });
+ok(st2.view.turnSeconds === 60, '沒有自訂答題時間的教室用學校的設定（60 秒）');
 ok(st2.view.P[0].atkLv === 10 && st2.view.P[0].defLv === 9 && st2.view.P[0].hpLv === 9 && st2.room.formula === undefined, '自訂科目的教室：攻擊只看國文（95 → Lv.10），學生拿不到公式');
 
 console.log('── 看圖題（題目、選項的圖）');

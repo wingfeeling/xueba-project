@@ -537,6 +537,79 @@
     });
     return { questions, errors };
   }
+  function answerOf(v) {
+    if (typeof v === "number") return Number.isInteger(v) && v >= 0 && v <= 3 ? v : -1;
+    const t = String(v ?? "").trim().toUpperCase().replace(/[Ａ-Ｄ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 65248)).replace(/[()（）]/g, "");
+    if (/^[ABCD]$/.test(t)) return "ABCD".indexOf(t);
+    if (/^[1-4]$/.test(t)) return Number(t) - 1;
+    return -1;
+  }
+  var IMG_HASH = /^[0-9a-f]{64}$/;
+  var DATA_URL = /^data:image\/(png|jpe?g|gif|webp);base64,/i;
+  function parseBankJSON(obj) {
+    if (Array.isArray(obj)) obj = { questions: obj };
+    if (!obj || typeof obj !== "object" || !Array.isArray(obj.questions)) return { questions: [], errors: ["JSON 裡找不到 questions（題目清單）"] };
+    const pool = obj.images && typeof obj.images === "object" ? obj.images : {};
+    const errors = [], questions = [], images = /* @__PURE__ */ new Set();
+    const imgOf = (v, where) => {
+      if (v === null || v === void 0 || v === "") return "";
+      let t = String(v).trim();
+      if (!DATA_URL.test(t) && !IMG_HASH.test(t) && typeof pool[t] === "string") t = pool[t].trim();
+      if (DATA_URL.test(t)) {
+        images.add(t);
+        return t;
+      }
+      if (IMG_HASH.test(t)) return t;
+      errors.push(`${where}：圖「${String(v).slice(0, 30)}」看不懂（要用 data:image/png;base64,… 或 images 裡的代號）`);
+      return null;
+    };
+    obj.questions.forEach((x, n) => {
+      const at = `第 ${n + 1} 題`;
+      if (!x || typeof x !== "object") {
+        errors.push(`${at}：格式不正確`);
+        return;
+      }
+      const text = String(x.text ?? x["題目"] ?? "").trim();
+      let opts = Array.isArray(x.options) ? x.options : Array.isArray(x["選項"]) ? x["選項"] : ["A", "B", "C", "D"].map((k) => x[k] ?? x["選項" + k]);
+      opts = [0, 1, 2, 3].map((i) => String(opts[i] ?? "").trim());
+      const answer = answerOf(x.answer ?? x["答案"]);
+      const starRaw = x.star ?? x["星級"] ?? x["難度"];
+      const star = starRaw === void 0 || starRaw === "" || starRaw === null ? 3 : Number(starRaw);
+      const img = imgOf(x.img ?? x["題目圖"], at);
+      const optSrc = Array.isArray(x.optImg) ? x.optImg : Array.isArray(x["選項圖"]) ? x["選項圖"] : [];
+      const optImg = [0, 1, 2, 3].map((i) => imgOf(optSrc[i], `${at} 選項 ${"ABCD"[i]}`));
+      if (img === null || optImg.includes(null)) return;
+      if (!text) {
+        errors.push(`${at}：題目空白`);
+        return;
+      }
+      if (text.length > 500) {
+        errors.push(`${at}：題目超過 500 個字`);
+        return;
+      }
+      if (answer < 0) {
+        errors.push(`${at}：答案要是 A～D`);
+        return;
+      }
+      if (!(Number.isInteger(star) && star >= 1 && star <= 5)) {
+        errors.push(`${at}：星級要是 1～5 的整數`);
+        return;
+      }
+      if (opts.some((o, i) => !o && !optImg[i])) {
+        errors.push(`${at}：四個選項都要有文字或圖`);
+        return;
+      }
+      if (opts.some((o) => o.length > 200)) {
+        errors.push(`${at}：選項超過 200 個字`);
+        return;
+      }
+      const q = { id: uid2("q"), text, options: opts, answer, star, subject: String(x.subject ?? x["科目"] ?? "").trim().slice(0, 20), explain: String(x.explain ?? x["解析"] ?? "").trim().slice(0, 500) };
+      if (img) q.img = img;
+      if (optImg.some(Boolean)) q.optImg = optImg;
+      questions.push(q);
+    });
+    return { name: String(obj.name ?? obj["題庫名稱"] ?? "").trim(), subject: String(obj.subject ?? obj["科目"] ?? "").trim(), questions, errors, images: [...images] };
+  }
   function downloadFile(name, content, mime = "text/csv;charset=utf-8") {
     if (sandboxed) return showText(name, String(content).replace(/^\ufeff/, ""));
     const blob = new Blob([content], { type: mime });
@@ -773,10 +846,18 @@
   async function staffRooms(user) {
     return (await api("GET", "rooms" + (user.role === "admin" ? "?all=1" : ""))).rooms;
   }
-  async function createRoom({ name, bankIds, formula = null }) {
-    return (await api("POST", "rooms", { name, bankIds, formula })).room;
+  async function createRoom({ name, bankIds, formula = null, turnSeconds = null }) {
+    return (await api("POST", "rooms", { name, bankIds, formula, turnSeconds })).room;
   }
-  var setRoomFormula = (code, formula) => api("PUT", `rooms/${enc(code)}/formula`, { formula });
+  async function updateRoom(code, patch) {
+    return (await api("PUT", "rooms/" + enc(code), patch)).room;
+  }
+  async function schoolRooms() {
+    return (await api("GET", "rooms?list=1")).rooms;
+  }
+  async function publicSchools() {
+    return (await api("GET", "public/schools")).schools;
+  }
   var deleteRoom = (room) => api("DELETE", "rooms/" + room.code);
   async function listBanks() {
     return (await api("GET", "banks")).banks;
@@ -1845,7 +1926,9 @@
   <section class="login">${HERO}
     <div class="login-box panel">
       <form id="pwlogin" autocomplete="on">
-        <label>學校代碼<input name="school" value="${esc2(qSchool || lastSchool)}" placeholder="例如 abc" autocomplete="organization" autocapitalize="off" spellcheck="false"></label>
+        <div class="field"><label for="schoolq">學校</label>
+          <div class="combo"><input id="schoolq" value="${esc2(qSchool || lastSchool)}" placeholder="輸入校名關鍵字，例如 高工" autocomplete="off" autocapitalize="off" spellcheck="false" role="combobox" aria-expanded="false" aria-autocomplete="list">
+          <div class="combo-list" role="listbox" hidden></div></div></div>
         <label>帳號<input name="username" required placeholder="學生請輸入學號" autocomplete="username" autocapitalize="off" spellcheck="false"></label>
         <label>密碼<input name="password" type="password" required autocomplete="current-password"></label>
         <label class="check"><input type="checkbox" name="remember" ${local.getItem("xueba_remember") === "0" ? "" : "checked"}> 在這台裝置保持登入（公用電腦請不要勾）</label>
@@ -1867,10 +1950,12 @@
     }).catch(() => {
     });
     const f = app.querySelector("#pwlogin");
+    const pickSchool = schoolCombo(f.querySelector(".combo"), qSchool || lastSchool);
     f.onsubmit = (e) => {
       e.preventDefault();
       const fd = new FormData(f);
-      const school = String(fd.get("school") || "").trim().toLowerCase();
+      const school = pickSchool();
+      if (school === null) return toast("請從清單選擇你的學校（可以輸入校名的關鍵字）", "bad");
       const remember = !!fd.get("remember");
       busy(f.querySelector("button"), async () => {
         const r = await api("POST", "auth/login", { school, username: String(fd.get("username")).trim(), password: String(fd.get("password")), remember });
@@ -1886,6 +1971,86 @@
       const r = await api("POST", "auth/google", { idToken, remember });
       await afterLogin(r, remember);
     });
+  }
+  function schoolCombo(box, initCode) {
+    const inp = box.querySelector("input"), list = box.querySelector(".combo-list");
+    let schools = null, picked = "", shown = [], hi = -1;
+    const label = (x) => `${x.name}（${x.code}）`;
+    const norm = (t) => String(t || "").trim().toLowerCase();
+    const matches = (t) => {
+      t = norm(t);
+      if (!schools) return [];
+      if (!t) return schools;
+      const words = t.split(/\s+/);
+      return schools.filter((x) => words.every((w) => x.name.toLowerCase().includes(w) || x.code.includes(w)));
+    };
+    const close = () => {
+      list.hidden = true;
+      inp.setAttribute("aria-expanded", "false");
+      hi = -1;
+    };
+    const draw = () => {
+      if (!schools) return;
+      const t = inp.value;
+      shown = matches(picked && t === label(schools.find((x) => x.code === picked) || {}) ? "" : t).slice(0, 60);
+      list.innerHTML = shown.length ? shown.map((x, i) => `<div class="combo-item ${i === hi ? "on" : ""} ${x.code === picked ? "sel" : ""}" role="option" data-i="${i}"><b>${esc2(x.name)}</b><small>${esc2(x.code)}</small></div>`).join("") : `<div class="combo-empty">${norm(t) ? "找不到符合的學校" : "還沒有學校"}</div>`;
+      list.hidden = false;
+      inp.setAttribute("aria-expanded", "true");
+    };
+    const choose = (x) => {
+      picked = x.code;
+      inp.value = label(x);
+      close();
+    };
+    publicSchools().then((arr) => {
+      schools = arr;
+      const cur = schools.find((x) => x.code === norm(initCode));
+      if (cur) {
+        picked = cur.code;
+        inp.value = label(cur);
+      }
+      if (document.activeElement === inp) draw();
+    }).catch(() => {
+      schools = null;
+      inp.placeholder = "學校代碼，例如 abc";
+    });
+    inp.onfocus = () => {
+      inp.select();
+      draw();
+    };
+    inp.oninput = () => {
+      picked = "";
+      hi = 0;
+      draw();
+    };
+    inp.onkeydown = (e) => {
+      if (list.hidden || !shown.length) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        hi = (hi + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
+        draw();
+        list.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && hi >= 0 && shown[hi]) {
+        e.preventDefault();
+        choose(shown[hi]);
+      } else if (e.key === "Escape") close();
+    };
+    list.onmousedown = (e) => e.preventDefault();
+    list.onclick = (e) => {
+      const i = e.target.closest("[data-i]")?.dataset.i;
+      if (i !== void 0) choose(shown[+i]);
+    };
+    inp.onblur = () => setTimeout(close, 120);
+    return () => {
+      const t = norm(inp.value);
+      if (!t) return "";
+      if (!schools) return t;
+      if (picked) return picked;
+      const exact = schools.find((x) => x.code === t || x.name.toLowerCase() === t);
+      if (exact) return exact.code;
+      const m = matches(t);
+      return m.length === 1 ? m[0].code : null;
+    };
   }
   function viewSetup(reset) {
     navSeq++;
@@ -2093,29 +2258,51 @@
     <div class="sec-head"><h2>🏟 進入教室</h2>
       <form class="code-join"><input name="code" inputmode="numeric" maxlength="6" placeholder="6 位數教室編號"><button class="btn primary">進入</button></form>
     </div>
-    <input class="search" id="roomq" placeholder="🔍 輸入教室名稱的開頭搜尋…">
+    <input class="search" id="roomq" placeholder="🔍 輸入教室名稱或編號搜尋…">
     <div class="room-list" id="roomlist"></div>
   </div>`;
   }
   function bindRoomFinder(u) {
     const list = app.querySelector("#roomlist");
-    let seq = 0, timer = null;
-    const draw = async (q) => {
-      const my = ++seq;
-      let rooms;
-      try {
-        rooms = await searchRooms(q, u.schoolId);
-      } catch (e) {
-        list.innerHTML = `<p class="empty">${esc2(e.message)}</p>`;
-        return;
-      }
-      if (my !== seq) return;
-      const recent = !String(q || "").trim();
-      list.innerHTML = (recent && rooms.length ? '<p class="note list-note">最近進過的教室</p>' : "") + (rooms.length ? rooms.map((r) => `<a class="room-card" href="#/room/${encodeURIComponent(r.code)}">
+    let seq = 0, timer = null, all = null;
+    const card = (r) => `<a class="room-card" href="#/room/${encodeURIComponent(r.code)}">
         <div class="rc-code">#${esc2(r.code)}</div>
         <div class="rc-name">${esc2(r.name)}</div>
         <div class="rc-meta">📚 ${esc2(r.bankName || r.bank?.name || "題庫")}</div>
-        <div class="rc-meta">👩‍🏫 ${esc2(r.ownerName || "")}</div></a>`).join("") : `<p class="empty">${recent ? "輸入老師給的 6 位數教室編號，或用教室名稱搜尋。" : "找不到符合的教室"}</p>`);
+        <div class="rc-meta">👩‍🏫 ${esc2(r.ownerName || "")}${r.turnSeconds ? `　⏱ ${r.turnSeconds} 秒` : ""}</div></a>`;
+    const draw = async (q) => {
+      const my = ++seq;
+      const blank = !String(q || "").trim();
+      if (blank) {
+        const recentP = searchRooms("", u.schoolId);
+        if (!all) {
+          try {
+            all = await schoolRooms();
+          } catch (e) {
+            all = null;
+          }
+        }
+        const recent0 = await recentP;
+        if (my !== seq) return;
+        const exist = all ? new Set(all.map((r) => r.code)) : null;
+        const recent = recent0.filter((r) => !exist || exist.has(r.code)).map((r) => (all || []).find((x) => x.code === r.code) || r);
+        list.innerHTML = (recent.length ? `<p class="note list-note">🕘 最近進過的教室</p>${recent.map(card).join("")}` : "") + (all === null ? '<p class="empty">暫時讀不到全校的教室，可以輸入教室編號進入。</p>' : all.length ? `<p class="note list-note">🏫 本校所有教室（${all.length}）</p>${all.map(card).join("")}` : '<p class="empty">學校還沒有老師建立教室。</p>');
+        return;
+      }
+      let rooms;
+      const t = String(q).trim().toLowerCase();
+      const local2 = all ? all.filter((r) => [r.code, r.name, r.bankName, r.ownerName].join(" ").toLowerCase().includes(t)) : [];
+      if (local2.length) rooms = local2;
+      else {
+        try {
+          rooms = await searchRooms(q, u.schoolId);
+        } catch (e) {
+          list.innerHTML = `<p class="empty">${esc2(e.message)}</p>`;
+          return;
+        }
+      }
+      if (my !== seq) return;
+      list.innerHTML = rooms.length ? rooms.map(card).join("") : '<p class="empty">找不到符合的教室</p>';
     };
     draw("");
     app.querySelector("#roomq").oninput = (e) => {
@@ -2153,7 +2340,8 @@
     const u = session.get();
     app.innerHTML = loadingHTML();
     page(async (alive) => {
-      const [room, s] = await Promise.all([getRoom(code, u.schoolId), settings(true)]);
+      const [room, s0] = await Promise.all([getRoom(code, u.schoolId), settings(true)]);
+      const s = room?.turnSeconds ? { ...s0, turnSeconds: room.turnSeconds } : s0;
       if (!alive()) return;
       if (!room) {
         toast("找不到這個教室", "bad");
@@ -2339,6 +2527,43 @@
     const v = app.querySelector("#tview");
     page((alive) => (tab === "banks" ? teacherBanks : teacherRooms)(v, u, alive));
   }
+  function bankPickHTML(banks, checked = []) {
+    return `<input class="search sm full" data-bankq placeholder="🔍 篩選題庫">
+      <div class="bank-pick">${banks.map((b) => `<label class="pick-row"><input type="checkbox" name="bank" value="${esc2(b.id)}" ${checked.includes(b.id) ? "checked" : ""}><span><b>${esc2(b.name)}</b><small>${esc2(b.subject || "")}${b.subject ? "・" : ""}${b.count} 題・${esc2(b.ownerName || "")}</small></span></label>`).join("")}</div>
+      <p class="note" data-picksum></p>`;
+  }
+  function bindBankPick(root, banks) {
+    const sum = root.querySelector("[data-picksum]"), bq = root.querySelector("[data-bankq]");
+    const picked = () => [...root.querySelectorAll('input[name="bank"]:checked')].map((x) => x.value);
+    const upd = () => {
+      if (!sum) return;
+      const ids = picked(), sel = banks.filter((b) => ids.includes(b.id));
+      sum.textContent = ids.length ? `已選 ${ids.length} 個題庫，共 ${sel.reduce((s, b) => s + b.count, 0)} 題` : "還沒選題庫";
+    };
+    root.addEventListener("change", upd);
+    upd();
+    if (bq) bq.oninput = () => {
+      const t = bq.value.trim();
+      root.querySelectorAll(".bank-pick .pick-row").forEach((r) => {
+        r.hidden = !!t && !r.textContent.includes(t);
+      });
+    };
+    return picked;
+  }
+  function turnPickHTML(st, cur) {
+    return `<div class="field-label">⏱ 每回合答題時間</div>
+    <label class="pick-row"><input type="radio" name="tmode" value="school" ${cur ? "" : "checked"}><span><b>用學校的設定（${st.turnSeconds} 秒）</b><small>註冊組在「數值設定」改了，這個教室也會跟著改</small></span></label>
+    <label class="pick-row"><input type="radio" name="tmode" value="custom" ${cur ? "checked" : ""}><span><b>這個教室自訂</b>
+      <span class="turn-input"><input type="number" name="turnSeconds" min="10" max="300" step="1" value="${cur || st.turnSeconds}"> 秒（10～300）</span></span></label>`;
+  }
+  function pickedTurn(root) {
+    if (root.querySelector('input[name="tmode"]:checked')?.value !== "custom") return { turnSeconds: null };
+    const n = Number(root.querySelector('input[name="turnSeconds"]').value);
+    if (!Number.isInteger(n) || n < 10 || n > 300) return { error: "每回合答題時間需在 10～300 秒（整數）" };
+    return { turnSeconds: n };
+  }
+  var roomFormulaOf = (root) => ({ atkSubjects: pickedSubjects(root, "atkSubjects"), defSubjects: pickedSubjects(root, "defSubjects"), hpSubjects: pickedSubjects(root, "hpSubjects") });
+  var formulaProblem = (x) => !x.atkSubjects.length ? "請至少勾選一個攻擊力科目" : !x.defSubjects.length ? "請至少勾選一個防禦力科目" : "";
   async function teacherRooms(v, u, alive = () => true) {
     const [rooms, banks, st] = await Promise.all([staffRooms(u), listBanks(), settings(true)]);
     if (!alive()) return;
@@ -2349,33 +2574,28 @@
       <h2>➕ 建立教室</h2>
       <label>教室名稱<input name="name" required maxlength="30" placeholder="例如 汽修科 期中複習擂台"></label>
       <div class="field-label">使用題庫（可以選很多個，題目會合在一起出）</div>
-      ${banks.length ? `<input class="search sm full" id="bankq" placeholder="🔍 篩選題庫">
-      <div class="bank-pick">${banks.map((b) => `<label class="pick-row"><input type="checkbox" name="bank" value="${esc2(b.id)}"><span><b>${esc2(b.name)}</b><small>${esc2(b.subject || "")}${b.subject ? "・" : ""}${b.count} 題・${esc2(b.ownerName || "")}</small></span></label>`).join("")}</div>
-      <p class="note" id="picksum">還沒選題庫</p>` : '<p class="empty">還沒有題庫，請先到「題庫管理」匯入。</p>'}
+      ${banks.length ? bankPickHTML(banks) : '<p class="empty">還沒有題庫，請先到「題庫管理」匯入。</p>'}
+      ${turnPickHTML(st, null)}
       <details class="room-formula"><summary>⚙ 這個教室自訂數值科目（選填）</summary>
         <p class="note">不勾「自訂」時，用學校註冊組設定的科目。例如這個教室只看國、英、數，可以在這裡改。</p>
         <label class="pick-row"><input type="checkbox" id="fcustom"><span><b>這個教室用自訂科目</b></span></label>
         <div id="fpick" hidden>${subjectPickerHTML(subjectUniverse(st), st)}</div>
       </details>
       <button class="btn primary" ${banks.length ? "" : "disabled"}>建立並產生教室編號</button>
-      <p class="note">系統會自動產生 6 位數編號，學生可用編號或名稱搜尋進入。</p>
+      <p class="note">系統會自動產生 6 位數編號，學生可用編號或名稱搜尋進入。建好之後可以按「✏ 編輯」改名稱、題庫、答題時間和數值科目。</p>
     </form>
     <div class="panel">
       <h2>🏟 ${u.role === "admin" ? "全校教室" : "我的教室"}</h2>
-      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>編號</th><th>名稱</th><th>題庫</th><th>數值科目</th><th>建立者</th><th></th></tr></thead><tbody>
-      ${rooms.map((r, i) => `<tr><td><b class="code">#${esc2(r.code)}</b></td><td><a href="#/room/${encodeURIComponent(r.code)}">${esc2(r.name)}</a></td><td>${esc2(r.bankName || "—")}</td><td>${r.custom ? '<span class="tag ok">自訂</span>' : '<span class="tag">學校設定</span>'}</td><td>${esc2(r.ownerName || "")}</td>
-          <td>${mine(r) ? `<div class="row wrap acts"><button class="btn ghost sm" type="button" data-formula="${i}">數值科目</button><button class="btn ghost sm" type="button" data-del="${i}">刪除</button></div>` : ""}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">還沒有教室</td></tr>'}
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>編號</th><th>名稱</th><th>題庫</th><th>答題時間</th><th>數值科目</th><th>建立者</th><th></th></tr></thead><tbody>
+      ${rooms.map((r, i) => `<tr><td><b class="code">#${esc2(r.code)}</b></td><td><a href="#/room/${encodeURIComponent(r.code)}">${esc2(r.name)}</a></td><td>${esc2(r.bankName || "—")}</td>
+          <td>${r.turnSeconds ? `<span class="tag ok">${r.turnSeconds} 秒</span>` : `<span class="tag">學校設定 ${st.turnSeconds} 秒</span>`}</td>
+          <td>${r.custom ? '<span class="tag ok">自訂</span>' : '<span class="tag">學校設定</span>'}</td><td>${esc2(r.ownerName || "")}</td>
+          <td>${mine(r) ? `<div class="row wrap acts"><button class="btn ghost sm" type="button" data-edit="${i}">✏ 編輯</button><button class="btn ghost sm" type="button" data-del="${i}">刪除</button></div>` : ""}</td></tr>`).join("") || '<tr><td colspan="7" class="empty">還沒有教室</td></tr>'}
       </tbody></table></div>
     </div>
   </div>`;
     const f = v.querySelector("#newroom");
-    const sum = v.querySelector("#picksum");
-    const picked = () => [...f.querySelectorAll('input[name="bank"]:checked')].map((x) => x.value);
-    f.addEventListener("change", () => {
-      if (!sum) return;
-      const ids = picked(), sel = banks.filter((b) => ids.includes(b.id));
-      sum.textContent = ids.length ? `已選 ${ids.length} 個題庫，共 ${sel.reduce((s, b) => s + b.count, 0)} 題` : "還沒選題庫";
-    });
+    const picked = banks.length ? bindBankPick(f, banks) : () => [];
     const fc = v.querySelector("#fcustom"), fp = v.querySelector("#fpick");
     if (fc) {
       fc.onchange = () => {
@@ -2383,30 +2603,23 @@
       };
       bindSubjectPicker(fp);
     }
-    const roomFormula = (root) => ({ atkSubjects: pickedSubjects(root, "atkSubjects"), defSubjects: pickedSubjects(root, "defSubjects"), hpSubjects: pickedSubjects(root, "hpSubjects") });
-    const formulaProblem = (x) => !x.atkSubjects.length ? "請至少勾選一個攻擊力科目" : !x.defSubjects.length ? "請至少勾選一個防禦力科目" : "";
-    const bq = v.querySelector("#bankq");
-    if (bq) bq.oninput = () => {
-      const t = bq.value.trim();
-      f.querySelectorAll(".pick-row").forEach((r) => {
-        r.hidden = !!t && !r.textContent.includes(t);
-      });
-    };
     f.onsubmit = (e) => {
       e.preventDefault();
       const ids = picked();
       if (!ids.length) return toast("請至少選一個題庫", "bad");
-      const formula = fc?.checked ? roomFormula(fp) : null;
+      const t = pickedTurn(f);
+      if (t.error) return toast(t.error, "bad");
+      const formula = fc?.checked ? roomFormulaOf(fp) : null;
       if (formula && formulaProblem(formula)) return toast(formulaProblem(formula), "bad");
       busy(f.querySelector("button.primary"), async () => {
-        const r = await createRoom({ name: new FormData(f).get("name").trim(), bankIds: ids, formula });
+        const r = await createRoom({ name: new FormData(f).get("name").trim(), bankIds: ids, formula, turnSeconds: t.turnSeconds });
         toast(`教室已建立，編號 #${r.code}`, "good");
         await teacherRooms(v, u);
       });
     };
     v.onclick = async (e) => {
-      const fi = e.target.closest("[data-formula]")?.dataset.formula;
-      if (fi !== void 0) return editRoomFormula(rooms[fi], st, () => teacherRooms(v, u), roomFormula, formulaProblem);
+      const ei = e.target.closest("[data-edit]")?.dataset.edit;
+      if (ei !== void 0) return busy(e.target, () => editRoom(rooms[ei], banks, st, () => teacherRooms(v, u)));
       const i = e.target.closest("[data-del]")?.dataset.del;
       if (i === void 0) return;
       if (!await ask("確定刪除這個教室？（作答紀錄會保留）", { ok: "刪除", danger: true })) return;
@@ -2416,29 +2629,42 @@
       });
     };
   }
-  async function editRoomFormula(room, st, reload, roomFormula, formulaProblem) {
+  async function editRoom(room, banks, st, reload) {
     const full = await getRoom(room.code, session.get()?.schoolId);
-    const cur = full?.formula || null;
-    const m = modal(`「${esc2(room.name)}」的數值科目`, `<form id="rf">
+    if (!full) throw new Error("找不到這個教室（可能已經刪除）");
+    const cur = full.formula || null;
+    const m = modal(`✏ 編輯教室 #${esc2(room.code)}`, `<form id="rf" class="room-edit">
+    <label>教室名稱<input name="name" required maxlength="30" value="${esc2(full.name)}"></label>
+    <div class="field-label">📚 使用題庫（可以選很多個）</div>
+    ${bankPickHTML(banks, full.bankIds || [])}
+    ${turnPickHTML(st, full.turnSeconds)}
+    <div class="field-label">⚙ 數值科目</div>
     <label class="pick-row"><input type="radio" name="mode" value="school" ${cur ? "" : "checked"}><span><b>用學校的設定</b><small>${esc2((formulas()?.rules || []).slice(1, 4).join("；"))}</small></span></label>
     <label class="pick-row"><input type="radio" name="mode" value="custom" ${cur ? "checked" : ""}><span><b>這個教室自訂科目</b></span></label>
     <div id="rfp" ${cur ? "" : "hidden"}>${subjectPickerHTML(subjectUniverse(st, cur ? [...cur.atkSubjects, ...cur.defSubjects, ...cur.hpSubjects] : []), cur || st)}</div>
-    <p class="note">修改後，新開始的對戰才會套用。倍數（血量 ×${st.hpMul}、防禦 ×${st.defMul}）用學校的設定。</p>
+    <p class="note">修改後，新開始的對戰才會套用；正在進行的對戰不受影響。教室編號不會改變。倍數（血量 ×${st.hpMul}、防禦 ×${st.defMul}）用學校的設定。</p>
     <button class="btn primary">儲存</button></form>`, { wide: true });
     const f = m.el.querySelector("#rf"), p = m.el.querySelector("#rfp");
+    const picked = bindBankPick(f, banks);
     bindSubjectPicker(p);
-    f.onchange = () => {
+    f.addEventListener("change", () => {
       p.hidden = f.querySelector('input[name="mode"]:checked').value !== "custom";
-    };
+    });
     f.onsubmit = (ev) => {
       ev.preventDefault();
+      const name = String(new FormData(f).get("name") || "").trim();
+      if (!name) return toast("請輸入教室名稱", "bad");
+      const ids = picked();
+      if (!ids.length) return toast("請至少選一個題庫", "bad");
+      const t = pickedTurn(f);
+      if (t.error) return toast(t.error, "bad");
       const custom = f.querySelector('input[name="mode"]:checked').value === "custom";
-      const formula = custom ? roomFormula(p) : null;
+      const formula = custom ? roomFormulaOf(p) : null;
       if (formula && formulaProblem(formula)) return toast(formulaProblem(formula), "bad");
       busy(f.querySelector(".btn.primary"), async () => {
-        await setRoomFormula(room.code, formula);
+        await updateRoom(room.code, { name, bankIds: ids, turnSeconds: t.turnSeconds, formula });
         m.close();
-        toast("已儲存", "good");
+        toast("教室已更新", "good");
         reload();
       });
     };
@@ -2457,6 +2683,12 @@
     if (!r.ok) throw new Error("題庫檔讀取失敗");
     return /\.json$/.test(pb.file) ? (await r.json()).questions : parseQuestions(await r.text()).questions;
   }
+  var blobToDataURL = (blob) => new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result);
+    fr.onerror = () => rej(fr.error);
+    fr.readAsDataURL(blob);
+  });
   var b64Of = (buf) => {
     let s = "";
     const u = new Uint8Array(buf);
@@ -2464,7 +2696,7 @@
     return btoa(s);
   };
   async function imageFileB64(file) {
-    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) throw new Error("請選 PNG、JPG、GIF 或 WebP 的圖");
+    if (!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type)) throw new Error("請選 PNG、JPG、GIF 或 WebP 的圖");
     if (file.size <= 4e5) return { b64: b64Of(await file.arrayBuffer()) };
     const bmp = await createImageBitmap(file);
     const f = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
@@ -2597,11 +2829,12 @@
   <div class="room-grid">
     <form class="panel" id="newbank">
       <h2>📥 匯入題庫</h2>
-      <label>題庫名稱<input name="name" required placeholder="例如 汽車修護丙級 引擎"></label>
+      <label>題庫名稱<input name="name" placeholder="例如 汽車修護丙級 引擎（JSON 檔裡有名稱時可以不填）"></label>
       <label>科目<input name="subject" placeholder="例如 汽修"></label>
-      <label>上傳 CSV 或技能檢定題庫 PDF<input type="file" name="file" accept=".csv,.txt,.tsv,.pdf"></label>
+      <label>上傳題庫 JSON、CSV 或技能檢定題庫 PDF<input type="file" name="file" accept=".json,.csv,.txt,.tsv,.pdf"></label>
       <label>或直接從 Excel（或題庫 PDF）複製貼上<textarea name="paste" rows="5" placeholder="題目,選項A,選項B,選項C,選項D,答案,星級,科目,解析"></textarea></label>
-      <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/questions_sample.csv" download>下載範例檔</a></div>
+      <div class="row wrap"><button class="btn primary">匯入</button><a class="btn ghost" href="samples/${encodeURIComponent("題庫匯入範例.json")}" download="題庫匯入範例.json">下載範例＋格式說明（JSON，可含圖）</a><a class="btn ghost" href="samples/questions_sample.csv" download>CSV 範例</a></div>
+      <p class="note">📄 <b>題庫 JSON</b>（建議）：可以含題目和選項的圖，「⬇ 匯出」下載的檔案就是這個格式，可以直接再匯入（例如搬到別的學校）。範例檔裡的「說明」寫了完整的格式；其他格式的題庫（Word、Excel、別的網站…）連同範例檔交給 AI，請它照說明轉成這個格式就能匯入。</p>
       <p class="note">CSV 欄位：<b>題目、選項A、選項B、選項C、選項D、答案（A~D）、星級（1~5）</b>，科目與解析可省略。星級越高代表題目越難。Excel 請另存「CSV UTF-8」。</p>
       <p class="note">🏅 <b>技能檢定學科題庫</b>：勞動部技能檢定中心的題庫 PDF 或學科測試試題 PDF 可以直接上傳，<b>看圖題的圖會一起匯入</b>（題目的圖、A～D 選項的圖都可以）。「工作項目」會當成科目；複選題不匯入（遊戲是四選一）；官方沒有難度，星級依題目長短自動分。從 PDF 複製貼上的文字沒有圖，看圖題會略過，請直接上傳 PDF。</p>
       <p class="note">匯入後在「檢視」裡可以幫題目加圖、換圖。</p>
@@ -2610,7 +2843,7 @@
       <h2>📚 全校題庫</h2>
       <div class="bank-list">${banks.map((b, i) => `<div class="bank"><div><b>${esc2(b.name)}</b><small>${esc2(b.subject || "")}${b.subject ? "・" : ""}${esc2(b.ownerName || "")}・共 ${b.count} 題${figTag(b.figs)}${sharedOf(b) ? '・<span class="tag ok">已分享</span>' : ""}</small>
           <div class="star-dist sm">${b.stars.map((n, k) => `<div><span>${k + 1}★</span><b>${n}</b></div>`).join("")}</div></div>
-          <div class="bank-btns"><button class="btn ghost sm" type="button" data-vbank="${i}">檢視</button>${mine(b) && library ? `<button class="btn ghost sm" type="button" data-share="${i}" title="分享到現成練習題庫，其他學校也能用">${sharedOf(b) ? "🔄 更新分享" : "📤 分享"}</button>` : ""}${mine(b) ? `<button class="btn ghost sm" type="button" data-delbank="${i}">刪除</button>` : ""}</div></div>`).join("") || '<p class="empty">尚無題庫</p>'}</div>
+          <div class="bank-btns"><button class="btn ghost sm" type="button" data-vbank="${i}">檢視</button><button class="btn ghost sm" type="button" data-xbank="${i}" title="下載題庫檔（JSON 含圖／CSV）">⬇ 匯出</button>${mine(b) && library ? `<button class="btn ghost sm" type="button" data-share="${i}" title="分享到現成練習題庫，其他學校也能用">${sharedOf(b) ? "🔄 更新分享" : "📤 分享"}</button>` : ""}${mine(b) ? `<button class="btn ghost sm" type="button" data-delbank="${i}">刪除</button>` : ""}</div></div>`).join("") || '<p class="empty">尚無題庫</p>'}</div>
     </div>
     <div class="panel lib">
       <div class="lib-head"><h2>📦 現成練習題庫</h2><input class="search sm" id="libq" placeholder="🔍 找題庫、科目、學校"></div>
@@ -2658,6 +2891,8 @@
           return toast(isPdf ? `PDF 讀不出來：${err.message || err}` : "檔案讀不出來", "bad");
         }
         if (!String(text || "").replace(/\u0002\d+\u0002/g, "").trim()) return toast(isPdf ? "PDF 裡沒有文字（可能是掃描圖檔）" : "請上傳檔案或貼上內容", "bad");
+        if (!isPdf && /^\s*[[{]/.test(String(text).replace(/^\ufeff/, ""))) return importBankJSON(String(text).replace(/^\ufeff/, ""), f, say);
+        if (!f.get("name").trim()) return toast("請輸入題庫名稱", "bad");
         const official2 = isPdf || looksOfficial(text);
         const { questions, errors, skipped, figures } = official2 ? parseOfficialBank(text) : parseQuestions(text);
         if (!questions.length) return toast(errors[0] || (skipped && skipped.multi + skipped.figure ? "這份題庫都是複選題或沒有圖的看圖題，沒有可匯入的題目" : "沒有可匯入的題目"), "bad");
@@ -2673,6 +2908,90 @@
         ${errors.length ? `<p>以下 ${errors.length} 筆有問題：</p><ul class="errs">${errors.slice(0, 200).map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>` : ""}`);
         else toast(`成功匯入 ${questions.length} 題`, "good");
         await reload();
+      });
+    };
+    async function importBankJSON(text, f, say) {
+      let obj;
+      try {
+        obj = JSON.parse(text);
+      } catch (err) {
+        return toast("JSON 格式錯誤：" + (err.message || err), "bad");
+      }
+      const r = parseBankJSON(obj);
+      if (!r.questions.length) return toast(r.errors[0] || "沒有可匯入的題目", "bad");
+      const name = f.get("name").trim() || r.name;
+      if (!name) return toast("請輸入題庫名稱", "bad");
+      if (r.questions.length > 3e3) return toast(`一個題庫最多 3000 題（這個檔案有 ${r.questions.length} 題），請分成幾個檔案`, "bad");
+      const map = /* @__PURE__ */ new Map();
+      if (r.images.length) {
+        const list = [];
+        for (let i = 0; i < r.images.length; i++) {
+          say(`處理圖片 ${i + 1}/${r.images.length}`);
+          try {
+            list.push(await imageFileB64(await (await fetch(r.images[i])).blob()));
+          } catch (err) {
+            return toast(`第 ${i + 1} 張圖讀不出來：${err.message || err}`, "bad");
+          }
+        }
+        say("上傳圖片…");
+        const hashes = await uploadImages(list, (n, t) => say(`上傳圖片 ${n}/${t}`));
+        r.images.forEach((u2, i) => map.set(u2, hashes[i]));
+      }
+      const fix = (v2) => v2 && map.has(v2) ? map.get(v2) : v2 || "";
+      r.questions.forEach((q) => {
+        if (q.img) q.img = fix(q.img);
+        if (q.optImg) q.optImg = q.optImg.map(fix);
+      });
+      say("儲存題目…");
+      await addBank({ name, subject: f.get("subject").trim() || r.subject, questions: r.questions });
+      const figs = r.questions.filter((q) => q.img || q.optImg).length;
+      if (r.errors.length) modal("部分題目未匯入", `<p>成功匯入 ${r.questions.length} 題${figs ? `，其中 ${figs} 題有圖` : ""}。</p><p>以下 ${r.errors.length} 筆有問題：</p><ul class="errs">${r.errors.slice(0, 200).map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>`);
+      else toast(`成功匯入 ${r.questions.length} 題${figs ? `（${figs} 題有圖）` : ""}`, "good");
+      await reload();
+    }
+    const exportBank = (meta) => {
+      const m = modal(`⬇ 匯出「${esc2(meta.name)}」`, `
+      <p><b>題庫 JSON</b>：題目、答案、解析和圖全部在一個檔案裡，可以在這個網站（或別的學校）用「匯入題庫」直接匯入。</p>
+      <p><b>CSV</b>：可以用 Excel 開來看、修改，再匯入；<b>不含圖</b>，有圖的題目會在「圖」欄註明。</p>
+      <div class="row wrap"><button class="btn primary" id="xjson">下載題庫 JSON（含圖）</button><button class="btn ghost" id="xcsv">下載 CSV</button></div>
+      <p class="note" id="xprog"></p>`);
+      const fileName = (ext) => `${meta.name.replace(/[\\/:*?"<>|#%]/g, "_")}_${stamp()}.${ext}`;
+      const prog = m.el.querySelector("#xprog");
+      m.el.querySelector("#xcsv").onclick = (e) => busy(e.target, async () => {
+        const b = await getBank(meta.id);
+        const figNote = (q) => [q.img && "題目有圖", ...(q.optImg || []).map((h, k) => h && `選項${"ABCD"[k]}有圖`)].filter(Boolean).join("、");
+        downloadFile(fileName("csv"), toCSV([
+          ["題目", "選項A", "選項B", "選項C", "選項D", "答案", "星級", "科目", "解析", "圖"],
+          ...b.questions.map((q) => [q.text, ...q.options, "ABCD"[q.answer], q.star, q.subject || "", q.explain || "", figNote(q)])
+        ]));
+      });
+      m.el.querySelector("#xjson").onclick = (e) => busy(e.target, async () => {
+        const b = await getBank(meta.id);
+        const hs = [...new Set(b.questions.flatMap((q) => [q.img, ...q.optImg || []]).filter(Boolean))];
+        const key = new Map(hs.map((h, i) => [h, "圖" + (i + 1)])), images = {};
+        for (let i = 0; i < hs.length; i++) {
+          prog.textContent = `下載圖片 ${i + 1}/${hs.length}…`;
+          const r = await fetch(imgUrl(hs[i]));
+          if (!r.ok) throw new Error(`有一張圖讀不到（${r.status}），請稍後再試`);
+          images[key.get(hs[i])] = await blobToDataURL(await r.blob());
+        }
+        prog.textContent = "";
+        const out = {
+          format: "xueba-bank",
+          version: 1,
+          "說明": "學霸 XUEBA 題庫檔。在「題庫管理 › 匯入題庫」上傳這個檔案就能匯入（含圖）。完整的格式說明請下載匯入頁的「範例＋格式說明」。",
+          name: meta.name,
+          subject: b.subject || meta.subject || "",
+          exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          questions: b.questions.map((q) => {
+            const x = { text: q.text, options: q.options, answer: "ABCD"[q.answer], star: q.star, subject: q.subject || "", explain: q.explain || "" };
+            if (q.img) x.img = key.get(q.img);
+            if (q.optImg && q.optImg.some(Boolean)) x.optImg = q.optImg.map((h) => h ? key.get(h) : "");
+            return x;
+          }),
+          images
+        };
+        downloadFile(fileName("json"), JSON.stringify(out, null, 1), "application/json");
       });
     };
     const openBank = async (meta) => {
@@ -2767,6 +3086,8 @@
           await reload();
         });
       }
+      const xi = e.target.closest("[data-xbank]")?.dataset.xbank;
+      if (xi !== void 0) return exportBank(banks[xi]);
       const vi = e.target.closest("[data-vbank]")?.dataset.vbank;
       if (vi !== void 0) return openBank(banks[vi]);
     };

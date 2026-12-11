@@ -572,3 +572,20 @@ img.fig[data-zoom] { cursor: zoom-in; }
 .lib-item .bank-btns { margin-top: auto; padding-top: .3em; flex-wrap: wrap; }
 .lib-sec { margin: 1.1em 0 0; font-size: .95rem; }
 @media (max-width: 640px) { .q-opts.pics { grid-template-columns: 1fr 1fr; } .opt img.opt-fig { max-height: 90px; } }
+
+/* 登入頁：學校選單（輸入校名關鍵字） */
+.field { margin-bottom: .9em; }
+.field > label { margin-bottom: .35em; }
+.combo { position: relative; }
+.combo-list { position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 4px); max-height: 260px; overflow-y: auto; background: #fff; border: 1px solid var(--line2); border-radius: 12px; box-shadow: 0 10px 28px rgba(29, 33, 64, .16); padding: .3em; }
+.combo-item { display: flex; justify-content: space-between; align-items: baseline; gap: .8em; padding: .55em .7em; border-radius: 9px; cursor: pointer; color: var(--text); }
+.combo-item small { color: var(--faint); font-family: monospace; }
+.combo-item:hover, .combo-item.on { background: var(--gold-soft); }
+.combo-item.sel b { color: var(--brand2); }
+.combo-empty { padding: .7em; color: var(--dim); font-size: .9rem; }
+
+/* 教室：每回合答題時間 */
+.turn-input { display: flex; align-items: center; gap: .4em; margin-top: .45em; font-weight: 500; color: var(--dim); }
+.turn-input input { width: 90px; margin: 0; padding: .35em .5em; }
+.room-edit .bank-pick { max-height: 220px; }
+.room-list .list-note:not(:first-child) { margin-top: .9em; }

@@ -15,6 +15,15 @@ export const masteryKey = (schoolId, studentNo, bankId) => `${schoolId}|${studen
 const SAFETY_ALARM_MS = 30 * 60_000;   // 每 30 分鐘檢查一次是否有人離線不回來
 const CLEANUP_MS = 10 * 60_000;        // 結束 10 分鐘後清掉房間資料
 
+/** 學校設定，再套上教室自訂的數值科目與每回合答題時間 */
+function roomSettings(settings, roomDoc, room) {
+  const mine = roomDoc && roomDoc.schoolId === room.schoolId ? roomDoc : null;
+  const s = mergeSettings(settings || {}, mine ? mine.formula : null);
+  const t = Number(mine && mine.turnSeconds);
+  if (Number.isFinite(t) && t >= 10 && t <= 300) s.turnSeconds = Math.round(t);
+  return s;
+}
+
 export class BattleRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -40,11 +49,14 @@ export class BattleRoom extends DurableObject {
   async init({ battleId, room, players, ai = false }) {
     if (await this.load()) throw new Error('房間已存在');
     const store = new Store(this.env);
-    const ids = room.bankIds || [];
+    // 讀最新的教室資料（老師剛改過題庫、科目、答題時間也會馬上生效；不放進送給學生的房間資料）
+    const roomDoc = await store.get(`rooms/${room.code}`);
+    const fresh = roomDoc && roomDoc.schoolId === room.schoolId && Array.isArray(roomDoc.bankIds) && roomDoc.bankIds.length ? roomDoc.bankIds : null;
+    const ids = fresh || room.bankIds || [];
+    if (fresh) room = { ...room, bankIds: ids, name: roomDoc.name || room.name };
     const mastKeys = players.flatMap(p => ids.map(id => masteryKey(room.schoolId, p.studentNo, id)));
-    const [settings, roomDoc, banks, mast, ...grades] = await Promise.all([
+    const [settings, banks, mast, ...grades] = await Promise.all([
       store.get(`settings/${room.schoolId}`),
-      store.get(`rooms/${room.code}`),   // 讀最新的教室自訂科目（不放進送給學生的房間資料）
       store.getMany('bankSecrets', ids),
       store.getMany('mastery', mastKeys),   // 每位學生在這些題庫的熟練度（答對的題目少出、答錯的多出）
       ...players.map(p => store.get(`grades/${room.schoolId}|${p.studentNo}`)),
@@ -75,7 +87,7 @@ export class BattleRoom extends DurableObject {
     this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className, ai: !!p.ai })) };
     this.g = E.createGame({
       players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i], mastery: mastery[i] })),
-      bank: { questions }, settings: mergeSettings(settings || {}, roomDoc && roomDoc.schoolId === room.schoolId ? roomDoc.formula : null), now,   // 學校設定 + 教室自訂科目
+      bank: { questions }, settings: roomSettings(settings, roomDoc, room), now,   // 學校設定 + 教室自訂科目、答題時間
     });
     this.g.aiIndex = ai ? 1 : -1;
     // 開局給雙方 15 秒連線的時間

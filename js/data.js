@@ -161,6 +161,64 @@ export function parseQuestions(text) {
   return { questions, errors };
 }
 
+// ── 題庫 JSON（學霸題庫格式，可含圖）───────────────────────
+// 格式說明寫在 samples/題庫匯入範例.json 的「說明」欄位，匯出的檔案也是這個格式。
+/** 答案：建議寫 "A"～"D"；字串 "1"～"4" 代表第 1～4 個；JSON 數字 0～3 代表第 1～4 個（舊版匯出檔） */
+function answerOf(v) {
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 0 && v <= 3 ? v : -1;
+  const t = String(v ?? '').trim().toUpperCase().replace(/[Ａ-Ｄ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[()（）]/g, '');
+  if (/^[ABCD]$/.test(t)) return 'ABCD'.indexOf(t);
+  if (/^[1-4]$/.test(t)) return Number(t) - 1;
+  return -1;
+}
+const IMG_HASH = /^[0-9a-f]{64}$/;
+const DATA_URL = /^data:image\/(png|jpe?g|gif|webp);base64,/i;
+/**
+ * 解析學霸題庫 JSON。回傳 { name, subject, questions, errors, images }
+ *   questions[].img / optImg[] 先放「圖的來源」：data:image/...;base64,...（或資料庫裡已有的圖的 SHA-256），
+ *   匯入時再上傳、換成 SHA-256。images 是用到的 data URL 清單（不重複）。
+ */
+export function parseBankJSON(obj) {
+  if (Array.isArray(obj)) obj = { questions: obj };
+  if (!obj || typeof obj !== 'object' || !Array.isArray(obj.questions)) return { questions: [], errors: ['JSON 裡找不到 questions（題目清單）'] };
+  const pool = obj.images && typeof obj.images === 'object' ? obj.images : {};
+  const errors = [], questions = [], images = new Set();
+  const imgOf = (v, where) => {
+    if (v === null || v === undefined || v === '') return '';
+    let t = String(v).trim();
+    if (!DATA_URL.test(t) && !IMG_HASH.test(t) && typeof pool[t] === 'string') t = pool[t].trim();   // 用 images 裡的代號
+    if (DATA_URL.test(t)) { images.add(t); return t; }
+    if (IMG_HASH.test(t)) return t;
+    errors.push(`${where}：圖「${String(v).slice(0, 30)}」看不懂（要用 data:image/png;base64,… 或 images 裡的代號）`);
+    return null;
+  };
+  obj.questions.forEach((x, n) => {
+    const at = `第 ${n + 1} 題`;
+    if (!x || typeof x !== 'object') { errors.push(`${at}：格式不正確`); return; }
+    const text = String(x.text ?? x['題目'] ?? '').trim();
+    let opts = Array.isArray(x.options) ? x.options : Array.isArray(x['選項']) ? x['選項'] : ['A', 'B', 'C', 'D'].map(k => x[k] ?? x['選項' + k]);
+    opts = [0, 1, 2, 3].map(i => String(opts[i] ?? '').trim());
+    const answer = answerOf(x.answer ?? x['答案']);
+    const starRaw = x.star ?? x['星級'] ?? x['難度'];
+    const star = starRaw === undefined || starRaw === '' || starRaw === null ? 3 : Number(starRaw);
+    const img = imgOf(x.img ?? x['題目圖'], at);
+    const optSrc = Array.isArray(x.optImg) ? x.optImg : Array.isArray(x['選項圖']) ? x['選項圖'] : [];
+    const optImg = [0, 1, 2, 3].map(i => imgOf(optSrc[i], `${at} 選項 ${'ABCD'[i]}`));
+    if (img === null || optImg.includes(null)) return;
+    if (!text) { errors.push(`${at}：題目空白`); return; }
+    if (text.length > 500) { errors.push(`${at}：題目超過 500 個字`); return; }
+    if (answer < 0) { errors.push(`${at}：答案要是 A～D`); return; }
+    if (!(Number.isInteger(star) && star >= 1 && star <= 5)) { errors.push(`${at}：星級要是 1～5 的整數`); return; }
+    if (opts.some((o, i) => !o && !optImg[i])) { errors.push(`${at}：四個選項都要有文字或圖`); return; }
+    if (opts.some(o => o.length > 200)) { errors.push(`${at}：選項超過 200 個字`); return; }
+    const q = { id: uid('q'), text, options: opts, answer, star, subject: String(x.subject ?? x['科目'] ?? '').trim().slice(0, 20), explain: String(x.explain ?? x['解析'] ?? '').trim().slice(0, 500) };
+    if (img) q.img = img;
+    if (optImg.some(Boolean)) q.optImg = optImg;
+    questions.push(q);
+  });
+  return { name: String(obj.name ?? obj['題庫名稱'] ?? '').trim(), subject: String(obj.subject ?? obj['科目'] ?? '').trim(), questions, errors, images: [...images] };
+}
+
 // 技能檢定官方學科題庫（PDF、看圖題）在 official.js
 export { looksOfficial, parseOfficialBank, pdfExtract, cropImages, pdfToText } from './official.js';
 
