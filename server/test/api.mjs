@@ -354,6 +354,31 @@ r = await call('GET', 'accounts?role=student&no=11203', null, REG);
 r = await call('POST', 'accounts/' + r.accounts[0].id + '/reset', null, REG);
 ok((await login('abc', '11203', 'newinit1')).status === 403 && (await login('abc', '11203', r.code)).token, '重設密碼後改回系統產生的初始密碼');
 
+console.log('── 註冊組匯入老師帳號、老師初始密碼');
+r = await call('POST', 'accounts/teachers', { records: [
+  { username: 'lin', name: '林老師', email: 'lin.teacher@gmail.com', pass: await hashPw('lin-init-1') },
+  { username: 'chen', name: '陳老師' },
+  { username: 'nobody' },
+  { username: '11201', name: '撞學號' },
+  { username: 'BAD NAME', name: 'x' },
+] }, REG);
+ok(r.created?.length === 2 && r.created.find(x => x.username === 'lin').imported && r.created.find(x => x.username === 'chen').code.length === 8, '匯入老師：有初始密碼的用匯入的，沒有的由系統產生');
+ok(r.errors?.length === 3, '新帳號沒有姓名、和學生帳號重複、帳號格式錯誤 → 列出錯誤');
+r = await login('abc', 'lin', 'lin-init-1');
+ok(r.token && r.me.role === 'teacher' && r.me.mustChange, '老師用匯入的初始密碼登入，要先改密碼');
+let L = (await call('POST', 'me/password', { password: 'lin-own-1' }, r.token)).token;
+r = await call('POST', 'accounts/teachers', { records: [{ username: 'lin', pass: await hashPw('lin-init-2') }, { username: 'chen', name: '陳志強', pass: await hashPw('chen-init-1') }] }, REG);
+ok(r.passSet === 1 && r.skipped.join() === 'lin' && r.updated === 1, '已經改過密碼的老師預設不換；只填帳號＋密碼可以幫老師設初始密碼');
+ok((await login('abc', 'chen', 'chen-init-1')).me?.mustChange, '用匯入的初始密碼登入');
+r = await call('GET', 'accounts', null, REG);
+ok(r.accounts?.find(x => x.username === 'chen')?.name === '陳志強', '已經有的老師更新姓名');
+r = await call('POST', 'accounts/teachers', { records: [{ username: 'lin', pass: await hashPw('lin-init-2') }], overwrite: true }, REG);
+ok(r.passSet === 1 && (await call('GET', 'me', null, L)).status === 401 && (await login('abc', 'lin', 'lin-init-2')).me?.mustChange, '勾選換掉：舊登入失效，用新的初始密碼登入');
+r = await call('POST', 'accounts/teachers', { records: [{ username: 'zhao', name: '趙老師' }] }, T);
+ok(r.status === 403, '老師不能匯入老師帳號');
+r = await call('POST', 'accounts/teachers', { records: [{ username: 'lin', name: '別校' }] }, X2);
+ok(r.created?.length === 1 && (await login('abc', 'lin', 'lin-init-2')).token, '別校可以有同名帳號，不影響這間學校');
+
 console.log('── 密碼錯太多次');
 for (let i = 0; i < 8; i++) await login('abc', '11202', 'bad' + i);
 r = await login('abc', '11202', 'stu-pass-2');

@@ -167,6 +167,24 @@ export async function importInitPasswords(records, overwrite, onProgress = () =>
   }
   return { saved, errors, skipped };
 }
+/**
+ * 註冊組匯入老師帳號（每批 200 人）：records = [{ username, name, email, password }]（password 可以空白 = 用系統產生的初始密碼）
+ * 密碼一樣在瀏覽器先加密才上傳。overwrite = 已經改過密碼的老師也換成匯入的密碼
+ */
+export async function importTeachers(records, overwrite, onProgress = () => { }) {
+  const out = { created: [], updated: 0, passSet: 0, skipped: [], errors: [] };
+  for (let i = 0; i < records.length; i += 200) {
+    const part = records.slice(i, i + 200), recs = [];
+    for (let j = 0; j < part.length; j += 8) {
+      recs.push(...await Promise.all(part.slice(j, j + 8).map(async x => ({ username: x.username, name: x.name, email: x.email, ...(x.password ? { pass: await hashInBrowser(x.password) } : {}) }))));
+      onProgress(i + Math.min(part.length, j + 8), records.length, '加密中');
+    }
+    const r = await api('POST', 'accounts/teachers', { records: recs, overwrite: !!overwrite });
+    out.created.push(...r.created); out.updated += r.updated; out.passSet += r.passSet; out.skipped.push(...r.skipped); out.errors.push(...r.errors);
+    onProgress(Math.min(records.length, i + 200), records.length, '上傳中');
+  }
+  return out;
+}
 export async function initialCodes(params) { return (await api('GET', 'accounts/codes?' + new URLSearchParams(params))).list; }
 
 // ── 學校（超級管理員）──

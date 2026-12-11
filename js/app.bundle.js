@@ -498,6 +498,52 @@
     });
     return { records, errors };
   }
+  function parseTeachers(text) {
+    const rows = parseCSV(text);
+    let h = -1, ix = {};
+    for (let i = 0; i < Math.min(rows.length, 10) && h < 0; i++) {
+      const m = mapHeaders(rows[i], { username: ["帳號", "老師帳號", "教師帳號", "登入帳號", "username", "account", "id"], name: ["姓名", "老師姓名", "教師姓名", "name"], email: ["gmail", "信箱", "電子郵件", "email", "e-mail"], password: ["初始密碼", "密碼", "預設密碼", "password"] });
+      if (m.username !== void 0) {
+        h = i;
+        ix = m;
+      }
+    }
+    if (h < 0) return { records: [], errors: ["找不到標題列：至少要有「帳號」這一欄（新老師還要有「姓名」）"] };
+    const records = [], errors = [], seen = /* @__PURE__ */ new Set();
+    rows.slice(h + 1).forEach((r) => {
+      const get = (k) => ix[k] === void 0 ? "" : String(r[ix[k]] ?? "").trim();
+      const username = get("username").replace(/\s/g, "").toLowerCase(), name = get("name"), email = get("email").toLowerCase(), password = get("password");
+      const who = username + (name ? `（${name}）` : "");
+      if (!username && !name && !password) return;
+      if (!username) {
+        errors.push(`「${name || "（沒有姓名）"}」那一列沒有帳號`);
+        return;
+      }
+      if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(username)) {
+        errors.push(`帳號 ${who}：只能用小寫英文、數字、. _ -，2～32 個字`);
+        return;
+      }
+      if (password && password.length < 6) {
+        errors.push(`帳號 ${who}：密碼至少 6 個字`);
+        return;
+      }
+      if (password.length > 64) {
+        errors.push(`帳號 ${who}：密碼最多 64 個字`);
+        return;
+      }
+      if (password && password.toLowerCase() === username) {
+        errors.push(`帳號 ${who}：密碼不能和帳號一樣`);
+        return;
+      }
+      if (seen.has(username)) {
+        errors.push(`帳號 ${who}：檔案裡重複出現`);
+        return;
+      }
+      seen.add(username);
+      records.push({ username, name, email, password });
+    });
+    return { records, errors };
+  }
   var Q_ALIASES = {
     text: ["題目", "題幹", "question"],
     a: ["a", "選項a", "選項1"],
@@ -967,6 +1013,25 @@
       onProgress(Math.min(records.length, i + 200), records.length, "上傳中");
     }
     return { saved, errors, skipped };
+  }
+  async function importTeachers(records, overwrite, onProgress = () => {
+  }) {
+    const out = { created: [], updated: 0, passSet: 0, skipped: [], errors: [] };
+    for (let i = 0; i < records.length; i += 200) {
+      const part = records.slice(i, i + 200), recs = [];
+      for (let j = 0; j < part.length; j += 8) {
+        recs.push(...await Promise.all(part.slice(j, j + 8).map(async (x) => ({ username: x.username, name: x.name, email: x.email, ...x.password ? { pass: await hashInBrowser(x.password) } : {} }))));
+        onProgress(i + Math.min(part.length, j + 8), records.length, "加密中");
+      }
+      const r = await api("POST", "accounts/teachers", { records: recs, overwrite: !!overwrite });
+      out.created.push(...r.created);
+      out.updated += r.updated;
+      out.passSet += r.passSet;
+      out.skipped.push(...r.skipped);
+      out.errors.push(...r.errors);
+      onProgress(Math.min(records.length, i + 200), records.length, "上傳中");
+    }
+    return out;
   }
   async function initialCodes(params) {
     return (await api("GET", "accounts/codes?" + new URLSearchParams(params))).list;
@@ -3348,6 +3413,47 @@
       });
     };
   }
+  function importTeachersDialog(u, done) {
+    const m = modal("📥 匯入老師帳號／初始密碼", `<form id="tiform">
+    <p class="note">欄位：<b>帳號</b>（必要，小寫英文、數字）、<b>姓名</b>（新老師必要）、<b>Gmail</b>（選填）、<b>初始密碼</b>（選填）。</p>
+    <p class="note">・新的帳號會建立老師帳號；初始密碼空白時，由系統產生，匯入後可以下載或列印帳號單。<br>・已經有的帳號會更新姓名、Gmail；有填初始密碼就換成這組密碼。<br>・只要幫老師設定初始密碼，填「帳號、初始密碼」兩欄就可以。</p>
+    <label>上傳 CSV<input type="file" name="file" accept=".csv,.txt,.tsv"></label>
+    <label>或從 Excel 複製貼上（含標題列）<textarea name="paste" rows="6" placeholder="帳號　姓名　Gmail　初始密碼"></textarea></label>
+    <label class="row" style="align-items:flex-start;gap:8px"><input type="checkbox" name="overwrite" style="width:auto;margin-top:4px"> <span>已經改過自己密碼的老師也換成匯入的初始密碼（他們的舊密碼會失效、所有裝置會被登出）</span></label>
+    <div class="row wrap"><button class="btn primary">匯入</button><button type="button" class="btn ghost" id="tisample">下載範例檔</button></div>
+    <p class="note">密碼至少 6 個字，不能和帳號一樣。密碼會在這台電腦先加密才上傳，系統之後也顯示不出來，請自己保留名單。老師用初始密碼第一次登入後，系統會要求改成自己的密碼。</p>
+    <div id="tiprog" class="note"></div></form>`);
+    const f = m.el.querySelector("#tiform");
+    m.el.querySelector("#tisample").onclick = () => downloadFile("學霸_老師帳號範例.csv", toCSV([["帳號", "姓名", "Gmail", "初始密碼"], ["wang", "王小明", "wang@gmail.com", "Wang2026"], ["lin", "林美華", "", "lin-0312"], ["chen", "陳志強", "", ""]]));
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(f), file = fd.get("file");
+      const text = file && file.size ? await readFile(file) : fd.get("paste");
+      if (!String(text || "").trim()) return toast("請上傳檔案或貼上內容", "bad");
+      const { records, errors } = parseTeachers(text);
+      if (!records.length) return toast(errors[0] || "沒有可匯入的資料", "bad");
+      const overwrite = !!fd.get("overwrite");
+      if (overwrite && !await ask("確定要連已經改過密碼的老師也一起換掉？他們會被登出，要用新的初始密碼重新登入。", { ok: "確定", danger: true })) return;
+      const prog = m.el.querySelector("#tiprog");
+      busy(f.querySelector("button"), async () => {
+        const r = await importTeachers(records, overwrite, (n, tot, what) => {
+          prog.textContent = `${what}… ${n} / ${tot}`;
+        });
+        const errs = [...errors, ...r.errors];
+        m.close();
+        await done();
+        const sum = [r.created.length && `新增 ${r.created.length} 位老師`, r.updated && `更新 ${r.updated} 位老師的資料`, r.passSet && `設定 ${r.passSet} 位老師的初始密碼`].filter(Boolean).join("、") || "沒有資料需要變更";
+        const withCode = r.created.filter((x) => !x.imported);
+        if (withCode.length) showCodes(`${sum}；以下是系統產生的初始密碼`, withCode, u.schoolId, u.schoolName);
+        const skip = r.skipped.length ? `<p>${r.skipped.length} 位老師已經改過自己的密碼，沒有更換：${esc2(r.skipped.slice(0, 30).join("、"))}${r.skipped.length > 30 ? " …" : ""}</p>` : "";
+        const more = `${skip}${errs.length ? `<p>以下資料未匯入：</p><ul class="errs">${errs.map((x) => `<li>${esc2(x)}</li>`).join("")}</ul>` : ""}`;
+        if (withCode.length) {
+          if (more) document.querySelector("#modal-root .m-body")?.insertAdjacentHTML("afterbegin", `<div class="panel warnbox">${more}</div>`);
+        } else if (more) modal("匯入結果", `<p>${sum}。</p>${more}`);
+        else toast(sum, "good");
+      });
+    };
+  }
   async function adminAccounts(v, u, alive = () => true) {
     const cls = await classes();
     if (!alive()) return;
@@ -3372,7 +3478,7 @@
         <button class="btn primary">新增</button>
         <p class="note">新增後會產生初始密碼，老師第一次登入時要改成自己的密碼。</p>
       </form>
-      <div class="panel"><div class="sec-head"><h2>👩‍🏫 老師帳號（${list.length}）</h2><button class="btn ghost sm" id="tcodes">下載未登入老師的初始密碼</button></div>
+      <div class="panel"><div class="sec-head"><h2>👩‍🏫 老師帳號（${list.length}）</h2><div class="row wrap"><button class="btn ghost sm" id="timport">📥 匯入老師帳號／初始密碼</button><button class="btn ghost sm" id="tcodes">下載未登入老師的初始密碼</button></div></div>
         <div class="tbl-wrap"><table class="tbl"><thead><tr><th>帳號</th><th>姓名</th><th>Gmail</th><th>狀態</th><th>最後登入</th><th></th></tr></thead><tbody>
         ${list.map((a) => `<tr><td><code>${esc2(a.username)}</code></td><td>${esc2(a.name)}</td><td>${esc2(a.email || "—")}</td><td>${statusHTML(a)}</td><td>${fmtTime(a.lastLoginAt)}</td><td>${accountActions(a)}</td></tr>`).join("") || '<tr><td colspan="6" class="empty">還沒有老師帳號</td></tr>'}
         </tbody></table></div></div>
@@ -3387,6 +3493,7 @@
           showCodes("老師帳號已建立", [a], u.schoolId, u.schoolName);
         });
       };
+      box.querySelector("#timport").onclick = () => importTeachersDialog(u, teachersPane);
       box.querySelector("#tcodes").onclick = (e) => busy(e.target, async () => showCodes("未登入老師的初始密碼", await initialCodes({}), u.schoolId, u.schoolName));
       bindAccountActions(box.querySelector(".tbl"), () => list, teachersPane, u.schoolId);
     }

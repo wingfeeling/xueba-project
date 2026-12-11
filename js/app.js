@@ -1364,6 +1364,45 @@ function importPasswordsDialog(done) {
   };
 }
 
+/** 註冊組匯入老師帳號（可以一起匯入初始密碼；只填帳號＋初始密碼 = 幫已經有的老師換初始密碼） */
+function importTeachersDialog(u, done) {
+  const m = modal('📥 匯入老師帳號／初始密碼', `<form id="tiform">
+    <p class="note">欄位：<b>帳號</b>（必要，小寫英文、數字）、<b>姓名</b>（新老師必要）、<b>Gmail</b>（選填）、<b>初始密碼</b>（選填）。</p>
+    <p class="note">・新的帳號會建立老師帳號；初始密碼空白時，由系統產生，匯入後可以下載或列印帳號單。<br>・已經有的帳號會更新姓名、Gmail；有填初始密碼就換成這組密碼。<br>・只要幫老師設定初始密碼，填「帳號、初始密碼」兩欄就可以。</p>
+    <label>上傳 CSV<input type="file" name="file" accept=".csv,.txt,.tsv"></label>
+    <label>或從 Excel 複製貼上（含標題列）<textarea name="paste" rows="6" placeholder="帳號　姓名　Gmail　初始密碼"></textarea></label>
+    <label class="row" style="align-items:flex-start;gap:8px"><input type="checkbox" name="overwrite" style="width:auto;margin-top:4px"> <span>已經改過自己密碼的老師也換成匯入的初始密碼（他們的舊密碼會失效、所有裝置會被登出）</span></label>
+    <div class="row wrap"><button class="btn primary">匯入</button><button type="button" class="btn ghost" id="tisample">下載範例檔</button></div>
+    <p class="note">密碼至少 6 個字，不能和帳號一樣。密碼會在這台電腦先加密才上傳，系統之後也顯示不出來，請自己保留名單。老師用初始密碼第一次登入後，系統會要求改成自己的密碼。</p>
+    <div id="tiprog" class="note"></div></form>`);
+  const f = m.el.querySelector('#tiform');
+  m.el.querySelector('#tisample').onclick = () => D.downloadFile('學霸_老師帳號範例.csv', D.toCSV([['帳號', '姓名', 'Gmail', '初始密碼'], ['wang', '王小明', 'wang@gmail.com', 'Wang2026'], ['lin', '林美華', '', 'lin-0312'], ['chen', '陳志強', '', '']]));
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(f), file = fd.get('file');
+    const text = file && file.size ? await readFile(file) : fd.get('paste');
+    if (!String(text || '').trim()) return toast('請上傳檔案或貼上內容', 'bad');
+    const { records, errors } = D.parseTeachers(text);
+    if (!records.length) return toast(errors[0] || '沒有可匯入的資料', 'bad');
+    const overwrite = !!fd.get('overwrite');
+    if (overwrite && !(await ask('確定要連已經改過密碼的老師也一起換掉？他們會被登出，要用新的初始密碼重新登入。', { ok: '確定', danger: true }))) return;
+    const prog = m.el.querySelector('#tiprog');
+    busy(f.querySelector('button'), async () => {
+      const r = await R.importTeachers(records, overwrite, (n, tot, what) => { prog.textContent = `${what}… ${n} / ${tot}`; });
+      const errs = [...errors, ...r.errors];
+      m.close(); await done();
+      const sum = [r.created.length && `新增 ${r.created.length} 位老師`, r.updated && `更新 ${r.updated} 位老師的資料`, r.passSet && `設定 ${r.passSet} 位老師的初始密碼`].filter(Boolean).join('、') || '沒有資料需要變更';
+      const withCode = r.created.filter(x => !x.imported);
+      if (withCode.length) showCodes(`${sum}；以下是系統產生的初始密碼`, withCode, u.schoolId, u.schoolName);
+      const skip = r.skipped.length ? `<p>${r.skipped.length} 位老師已經改過自己的密碼，沒有更換：${esc(r.skipped.slice(0, 30).join('、'))}${r.skipped.length > 30 ? ' …' : ''}</p>` : '';
+      const more = `${skip}${errs.length ? `<p>以下資料未匯入：</p><ul class="errs">${errs.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}`;
+      if (withCode.length) { if (more) document.querySelector('#modal-root .m-body')?.insertAdjacentHTML('afterbegin', `<div class="panel warnbox">${more}</div>`); }   // 帳號單和匯入結果放在同一個視窗
+      else if (more) modal('匯入結果', `<p>${sum}。</p>${more}`);
+      else toast(sum, 'good');
+    });
+  };
+}
+
 async function adminAccounts(v, u, alive = () => true) {
   const cls = await R.classes();
   if (!alive()) return;
@@ -1389,7 +1428,7 @@ async function adminAccounts(v, u, alive = () => true) {
         <button class="btn primary">新增</button>
         <p class="note">新增後會產生初始密碼，老師第一次登入時要改成自己的密碼。</p>
       </form>
-      <div class="panel"><div class="sec-head"><h2>👩‍🏫 老師帳號（${list.length}）</h2><button class="btn ghost sm" id="tcodes">下載未登入老師的初始密碼</button></div>
+      <div class="panel"><div class="sec-head"><h2>👩‍🏫 老師帳號（${list.length}）</h2><div class="row wrap"><button class="btn ghost sm" id="timport">📥 匯入老師帳號／初始密碼</button><button class="btn ghost sm" id="tcodes">下載未登入老師的初始密碼</button></div></div>
         <div class="tbl-wrap"><table class="tbl"><thead><tr><th>帳號</th><th>姓名</th><th>Gmail</th><th>狀態</th><th>最後登入</th><th></th></tr></thead><tbody>
         ${list.map(a => `<tr><td><code>${esc(a.username)}</code></td><td>${esc(a.name)}</td><td>${esc(a.email || '—')}</td><td>${statusHTML(a)}</td><td>${fmtTime(a.lastLoginAt)}</td><td>${accountActions(a)}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">還沒有老師帳號</td></tr>'}
         </tbody></table></div></div>
@@ -1403,6 +1442,7 @@ async function adminAccounts(v, u, alive = () => true) {
         showCodes('老師帳號已建立', [a], u.schoolId, u.schoolName);
       });
     };
+    box.querySelector('#timport').onclick = () => importTeachersDialog(u, teachersPane);
     box.querySelector('#tcodes').onclick = e => busy(e.target, async () => showCodes('未登入老師的初始密碼', await R.initialCodes({}), u.schoolId, u.schoolName));
     bindAccountActions(box.querySelector('.tbl'), () => list, teachersPane, u.schoolId);
   }

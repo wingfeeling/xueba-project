@@ -132,6 +132,36 @@ export function parsePasswords(text) {
   return { records, errors };
 }
 
+/**
+ * 解析老師帳號（CSV 檔或從 Excel 複製貼上）：必要欄位「帳號」；新帳號要有「姓名」；
+ * 「Gmail」「初始密碼」可省略（密碼空白 = 系統產生）。回傳 { records: [{ username, name, email, password }], errors }
+ */
+export function parseTeachers(text) {
+  const rows = parseCSV(text);
+  let h = -1, ix = {};
+  for (let i = 0; i < Math.min(rows.length, 10) && h < 0; i++) {
+    const m = mapHeaders(rows[i], { username: ['帳號', '老師帳號', '教師帳號', '登入帳號', 'username', 'account', 'id'], name: ['姓名', '老師姓名', '教師姓名', 'name'], email: ['gmail', '信箱', '電子郵件', 'email', 'e-mail'], password: ['初始密碼', '密碼', '預設密碼', 'password'] });
+    if (m.username !== undefined) { h = i; ix = m; }
+  }
+  if (h < 0) return { records: [], errors: ['找不到標題列：至少要有「帳號」這一欄（新老師還要有「姓名」）'] };
+  const records = [], errors = [], seen = new Set();
+  rows.slice(h + 1).forEach(r => {
+    const get = k => ix[k] === undefined ? '' : String(r[ix[k]] ?? '').trim();
+    const username = get('username').replace(/\s/g, '').toLowerCase(), name = get('name'), email = get('email').toLowerCase(), password = get('password');
+    const who = username + (name ? `（${name}）` : '');
+    if (!username && !name && !password) return;   // 空白列
+    if (!username) { errors.push(`「${name || '（沒有姓名）'}」那一列沒有帳號`); return; }
+    if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(username)) { errors.push(`帳號 ${who}：只能用小寫英文、數字、. _ -，2～32 個字`); return; }
+    if (password && password.length < 6) { errors.push(`帳號 ${who}：密碼至少 6 個字`); return; }
+    if (password.length > 64) { errors.push(`帳號 ${who}：密碼最多 64 個字`); return; }
+    if (password && password.toLowerCase() === username) { errors.push(`帳號 ${who}：密碼不能和帳號一樣`); return; }
+    if (seen.has(username)) { errors.push(`帳號 ${who}：檔案裡重複出現`); return; }
+    seen.add(username);
+    records.push({ username, name, email, password });
+  });
+  return { records, errors };
+}
+
 const Q_ALIASES = {
   text: ['題目', '題幹', 'question'],
   a: ['a', '選項a', '選項1'], b: ['b', '選項b', '選項2'], c: ['c', '選項c', '選項3'], d: ['d', '選項d', '選項4'],

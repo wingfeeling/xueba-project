@@ -240,7 +240,7 @@ async function createStaffAccount(store, env, { schoolId, role, username, name, 
 
 // ── 需要登入的功能 ─────────────────────────────────────────────
 async function route(method, [a, b, c, d], q, body, me, env, store, token, url) {
-  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass', 'images', 'missing', 'copy']);
+  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass', 'teachers', 'images', 'missing', 'copy']);
   const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
   const sid = me.schoolId;
   switch (M) {
@@ -405,6 +405,7 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       return { ok: true, username: acc.username, code: await code(b, n) };
     }
     case 'POST accounts/initpass': return importInitPasswords(body, me, store);
+    case 'POST accounts/teachers': return importTeachers(body, me, env, store);
     case 'DELETE accounts/:': {
       const acc = await store.get(`accounts/${b}`);
       if (!acc || !canManage(me, acc)) notFound('找不到這個帳號');
@@ -830,6 +831,69 @@ async function importInitPasswords(body, me, store) {
   }
   if (ops.length) { await store.batch(ops); forgetSessions(); }
   return { saved: ops.length, skipped, errors };
+}
+
+/**
+ * 註冊組匯入老師帳號：records = [{ username, name, email, pass: { s, h, i } }]（每批最多 400 人）
+ *   新帳號：建立老師帳號；有 pass（在註冊組瀏覽器先雜湊的初始密碼）就用它，沒有就用系統產生的初始密碼。
+ *   已經有的老師帳號：更新姓名、Gmail（有填才改）；有 pass 時換成匯入的初始密碼
+ *     （已經改過自己密碼的老師預設略過；overwrite = true 時一起換，舊密碼和所有登入失效）。
+ */
+async function importTeachers(body, me, env, store) {
+  adminOnly(me);
+  const sid = me.schoolId, overwrite = !!body.overwrite;
+  const list = Array.isArray(body.records) ? body.records.slice(0, 400) : bad('沒有資料');
+  const code = await codeMaker(env);
+  const errors = [], skipped = [], recs = [], seen = new Set();
+  for (const r of list) {
+    const username = str(r.username, 32).toLowerCase(), name = str(r.name, 30), email = str(r.email, 100).toLowerCase();
+    if (!USERNAME.test(username)) { errors.push(`帳號「${username}」：只能用小寫英文、數字、. _ -，2～32 個字`); continue; }
+    if (seen.has(username)) { errors.push(`帳號 ${username}：檔案裡重複出現`); continue; }
+    seen.add(username);
+    if (email && !EMAIL.test(email)) { errors.push(`帳號 ${username}：信箱格式不正確`); continue; }
+    let pass = null;
+    if (r.pass) { pass = cleanPassRecord(r.pass); if (!pass) { errors.push(`帳號 ${username}：密碼資料不正確`); continue; } }
+    recs.push({ username, name, email, pass });
+  }
+  const [logins, emails] = await Promise.all([
+    store.getMany('logins', recs.map(x => `${sid}|${x.username}`)),
+    store.getMany('emails', recs.filter(x => x.email).map(x => x.email)),
+  ]);
+  const accts = await store.getMany('accounts', [...logins.values()].map(x => x.accountId));
+  const ops = [], created = [], usedEmails = new Set(), ts = Date.now();
+  let updated = 0, passSet = 0;
+  for (const { username, name, email, pass } of recs) {
+    const login = logins.get(`${sid}|${username}`);
+    const acc = login && accts.get(login.accountId);
+    if (login && (!acc || acc.role !== 'teacher' || acc.schoolId !== sid)) { errors.push(`帳號 ${username}：已經被學生或其他人使用`); continue; }
+    const accountId = login ? login.accountId : newId('acc');
+    const owner = email && emails.get(email);
+    if (email && ((owner && owner.accountId !== accountId) || usedEmails.has(email))) { errors.push(`帳號 ${username}：信箱 ${email} 已經綁定在別的帳號`); continue; }
+    if (email) usedEmails.add(email);
+    if (!acc) {
+      if (!name) { errors.push(`帳號 ${username}：新帳號要有姓名`); continue; }
+      ops.push({ path: `logins/${sid}|${username}`, data: { accountId } });
+      ops.push({ path: `accounts/${accountId}`, data: { schoolId: sid, role: 'teacher', username, name, email, resetN: 0, sessVer: 0, createdAt: ts, ...(pass ? { initPass: pass } : {}) } });
+      if (email) ops.push({ path: `emails/${email}`, data: { accountId } });
+      created.push({ id: accountId, username, name, role: 'teacher', imported: !!pass, code: pass ? '' : await code(accountId, 0) });
+      if (pass) passSet++;
+      continue;
+    }
+    const patch = {};
+    if (name && name !== acc.name) patch.name = name;
+    if (email && email !== (acc.email || '')) {
+      if (acc.email) ops.push({ path: `emails/${acc.email}`, delete: true });
+      ops.push({ path: `emails/${email}`, data: { accountId } });
+      patch.email = email;
+    }
+    if (pass) {
+      if (acc.pass && !overwrite) skipped.push(username);
+      else { Object.assign(patch, { initPass: pass, pass: null, sessVer: (acc.sessVer || 0) + 1, failCount: 0, lockUntil: 0 }); passSet++; }
+    }
+    if (Object.keys(patch).length) { ops.push({ path: `accounts/${accountId}`, data: patch, merge: true }); updated++; }
+  }
+  if (ops.length) { await store.batch(ops); forgetSessions(); }
+  return { created, updated, passSet, skipped, errors };
 }
 
 /** 各科分數：{ 科目: 分數 }。分數只取數字的部分（58* → 58），沒有數字的格子代表沒有分數 */
