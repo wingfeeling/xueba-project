@@ -227,13 +227,14 @@ export async function analytics({ className = '', roomId = '', days = 30 }) {
   const logins = {};
   for (const [no, s] of Object.entries(r.stats || {})) logins[no] = { count: s.loginCount || 0, last: s.lastLoginAt || 0 };
   let students = r.students;
-  if (!className) {   // 只選教室：從對戰紀錄裡整理出學生
+  const roomOnly = !className && !!roomId;
+  if (roomOnly) {   // 只選教室：從對戰紀錄裡整理出學生
     const m = new Map();
     r.battles.forEach(b => b.players.forEach(p => { if (!p.ai && !m.has(p.studentNo)) m.set(p.studentNo, { studentNo: p.studentNo, name: p.name, className: p.className }); }));
     students = [...m.values()];
   }
   // 只選教室時沒有讀學生的累計統計（省讀取），登入次數顯示「—」
-  return { students, answers, battles, logins: className ? logins : null, reads: r._usage?.reads || 0 };
+  return { students, answers, battles, logins: roomOnly ? null : logins, reads: r._usage?.reads || 0 };
 }
 
 /** 某位學生的完整紀錄（時間由新到舊）：[{ ts, type, ...}] type = login / enter_room / battle_end / answer */

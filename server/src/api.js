@@ -348,11 +348,11 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
         const cls = str(q.get('className'), 30), no = str(q.get('no'), 20).toLowerCase();
         if (no) { const m = await store.get(`logins/${sid}|${no}`); const acc = m && await store.get(`accounts/${m.accountId}`); rows = acc && acc.role === 'student' ? [{ id: m.accountId, ...acc }] : []; }
         else if (cls) rows = await store.query('accounts', [['classKey', '==', classKey(sid, cls)]], 300);
-        else bad('請選擇班級或輸入學號');
+        else rows = await store.query('accounts', [['schoolId', '==', sid], ['role', '==', 'student']], 5000);   // 沒選班級：全校學生
       } else {
         rows = await store.query('accounts', [['schoolId', '==', sid], ['role', '==', 'teacher']], 1000);
       }
-      return { accounts: rows.map(accountOut).sort((x, y) => (x.studentNo || x.username).localeCompare(y.studentNo || y.username)) };
+      return { accounts: rows.map(accountOut).sort((x, y) => (x.className || '').localeCompare(y.className || '', 'zh-Hant', { numeric: true }) || (x.studentNo || x.username).localeCompare(y.studentNo || y.username)) };
     }
     case 'POST accounts': {   // 註冊組新增老師帳號
       adminOnly(me);
@@ -685,19 +685,19 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       staffOnly(me);
       const cls = str(q.get('className'), 30), roomCode = str(q.get('roomCode'), 6);
       const days = Math.min(365, Math.max(1, Number(q.get('days')) || 30));
-      if (!cls && !roomCode) bad('請選擇班級或教室');
+      const all = !cls && !roomCode;   // 班級、教室都沒選：全校學生
       const since = Date.now() - days * DAY;
       const [students, stats, accts, battles] = await Promise.all([
-        cls ? store.query('grades', [['classKey', '==', classKey(sid, cls)]], 300) : Promise.resolve([]),
-        cls ? store.query('studentStats', [['classKey', '==', classKey(sid, cls)]], 300) : Promise.resolve([]),
-        cls ? store.query('accounts', [['classKey', '==', classKey(sid, cls)]], 300) : Promise.resolve([]),
+        cls ? store.query('grades', [['classKey', '==', classKey(sid, cls)]], 300) : all ? store.query('grades', [['schoolId', '==', sid]], 5000) : Promise.resolve([]),
+        cls ? store.query('studentStats', [['classKey', '==', classKey(sid, cls)]], 300) : all ? store.query('studentStats', [['schoolId', '==', sid]], 5000) : Promise.resolve([]),
+        cls ? store.query('accounts', [['classKey', '==', classKey(sid, cls)]], 300) : all ? store.query('accounts', [['schoolId', '==', sid], ['role', '==', 'student']], 5000) : Promise.resolve([]),
         roomCode ? store.query('battles', [['roomCode', '==', roomCode], ['schoolId', '==', sid]], 1000) : store.query('battles', [['endedAt', '>=', since], ['schoolId', '==', sid]], 3000),
       ]);
       const nick = Object.fromEntries(accts.map(x => [x.studentNo, x.nickname || '']));
       const inClass = bt => !cls || bt.players.some(p => !p.ai && p.className === cls);
       const list = battles.filter(bt => (bt.endedAt || 0) >= since && inClass(bt));
       const s = await settingsOf(store, sid);
-      return { students: students.map(g => ({ ...gradeOut(g, s), nickname: nick[g.studentNo] || '' })), stats: Object.fromEntries(stats.map(x => [x.studentNo, x])), battles: list, since, days };
+      return { students: students.map(g => ({ ...gradeOut(g, s), nickname: nick[g.studentNo] || '' })).sort((x, y) => (x.className || '').localeCompare(y.className || '', 'zh-Hant', { numeric: true }) || String(x.studentNo).localeCompare(String(y.studentNo))), stats: Object.fromEntries(stats.map(x => [x.studentNo, x])), battles: list, since, days };
     }
     case 'GET students/:/logs': {
       staffOnly(me);

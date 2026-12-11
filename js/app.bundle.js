@@ -1069,14 +1069,15 @@
     const logins = {};
     for (const [no, s] of Object.entries(r.stats || {})) logins[no] = { count: s.loginCount || 0, last: s.lastLoginAt || 0 };
     let students = r.students;
-    if (!className) {
+    const roomOnly = !className && !!roomId;
+    if (roomOnly) {
       const m = /* @__PURE__ */ new Map();
       r.battles.forEach((b) => b.players.forEach((p) => {
         if (!p.ai && !m.has(p.studentNo)) m.set(p.studentNo, { studentNo: p.studentNo, name: p.name, className: p.className });
       }));
       students = [...m.values()];
     }
-    return { students, answers, battles, logins: className ? logins : null, reads: r._usage?.reads || 0 };
+    return { students, answers, battles, logins: roomOnly ? null : logins, reads: r._usage?.reads || 0 };
   }
   async function studentTimeline(no) {
     const r = await api("GET", `students/${enc(no)}/logs`);
@@ -1954,12 +1955,13 @@
     const links = {
       student: [["#/home", "🏠 大廳"]],
       teacher: [["#/teacher/rooms", "🏟 教室"], ["#/teacher/banks", "📚 題庫"], ["#/analytics", "📊 學習分析"]],
-      admin: [["#/admin/grades", "📥 成績匯入"], ["#/admin/accounts", "👥 帳號管理"], ["#/admin/settings", "⚙ 數值設定"], ["#/teacher/rooms", "🏟 教室"], ["#/teacher/banks", "📚 題庫"], ["#/analytics", "📊 學習分析"], ["#/admin/data", "💾 資料"]],
+      admin: [["#/admin/grades", "📥 成績匯入"], ["#/admin/accounts", "👥 帳號管理"], ["#/admin/settings", "⚙ 數值設定"], ["#/teacher/rooms", "🏟 教室"], ["#/teacher/banks", "📚 題庫"], ["#/analytics", "📊 學習分析"], ["#/admin/data", "💾 資料備份"]],
       super: [["#/super", "🏫 學校管理"]]
     }[user.role] || [];
+    const here = { "#/admin": "#/admin/grades", "#/teacher": "#/teacher/rooms" }[location.hash.replace(/\/$/, "")] || location.hash;
     topbar.innerHTML = `
     <a class="logo" href="#/home"><span>學霸</span><small>XUEBA</small></a>
-    <nav>${links.map(([h, t]) => `<a href="${h}" class="${location.hash.startsWith(h) ? "on" : ""}">${t}</a>`).join("")}</nav>
+    <nav>${links.map(([h, t]) => `<a href="${h}" class="${here.startsWith(h) ? "on" : ""}">${t}</a>`).join("")}</nav>
     <div class="me">
       <a class="me-link ${location.hash.startsWith("#/profile") ? "on" : ""}" href="#/profile" title="個人設定">${avatarHTML(user.display, "xs", user.photo)}<b>${esc2(user.display)}</b></a>
       <span class="role r-${user.role}">${user.schoolName ? esc2(user.schoolName) + "・" : ""}${ROLE[user.role]}</span>
@@ -2583,12 +2585,9 @@
     } });
     cleanup = () => ob.destroy();
   }
-  function tabsHTML(base, tabs, cur) {
-    return `<div class="page-tabs">${tabs.map(([k, t]) => `<a href="#/${base}/${k}" class="${k === cur ? "on" : ""}">${t}</a>`).join("")}</div>`;
-  }
   function viewTeacher(tab) {
     const u = session.get();
-    app.innerHTML = `<section class="page">${tabsHTML("teacher", [["rooms", "🏟 教室管理"], ["banks", "📚 題庫管理"]], tab)}<div id="tview">${loadingHTML()}</div></section>`;
+    app.innerHTML = `<section class="page"><div id="tview">${loadingHTML()}</div></section>`;
     const v = app.querySelector("#tview");
     page((alive) => (tab === "banks" ? teacherBanks : teacherRooms)(v, u, alive));
   }
@@ -3230,7 +3229,7 @@
   }
   function viewAdmin(tab) {
     const u = session.get();
-    app.innerHTML = `<section class="page">${tabsHTML("admin", [["grades", "📥 成績匯入"], ["accounts", "👥 帳號管理"], ["settings", "⚙ 數值設定"], ["data", "💾 資料備份"]], tab)}<div id="aview">${loadingHTML()}</div></section>`;
+    app.innerHTML = `<section class="page"><div id="aview">${loadingHTML()}</div></section>`;
     const v = app.querySelector("#aview");
     page((alive) => ({ grades: adminGrades, accounts: adminAccounts, settings: adminSettings, data: adminData }[tab] || adminGrades)(v, u, alive));
   }
@@ -3501,11 +3500,12 @@
       box.innerHTML = `
     <div class="panel">
       <div class="sec-head"><h2>🎓 學生帳號</h2>
-        <div class="row wrap"><select id="acls"><option value="">選擇班級</option>${cls.map((c) => `<option>${esc2(c)}</option>`).join("")}</select>
+        <div class="row wrap"><select id="acls"><option value="">全校學生</option>${cls.map((c) => `<option>${esc2(c)}</option>`).join("")}</select>
           <input class="search sm" id="ano" placeholder="🔍 輸入學號查詢">
           <button class="btn ghost sm" id="scodes" disabled>下載／列印本班初始密碼</button>
           <button class="btn ghost sm" id="spass">🔑 匯入初始密碼</button></div></div>
       <p class="note">學生帳號在「成績匯入」時自動建立（帳號 = 學號）。刪除學生帳號會一起刪除成績。</p>
+      <p class="note" id="scount"></p>
       <div class="tbl-wrap"><table class="tbl" id="atbl"></table></div>
     </div>`;
       let list = [], seq = 0;
@@ -3514,13 +3514,9 @@
         const my = ++seq;
         const no = box.querySelector("#ano").value.trim(), c = box.querySelector("#acls").value;
         box.querySelector("#scodes").disabled = !c;
-        if (!no && !c) {
-          tbl.innerHTML = '<tbody><tr><td class="empty">請選擇班級或輸入學號</td></tr></tbody>';
-          return;
-        }
         tbl.innerHTML = '<tbody><tr><td class="empty">載入中…</td></tr></tbody>';
         try {
-          list = await listAccounts(no ? { role: "student", no } : { role: "student", className: c });
+          list = await listAccounts(no ? { role: "student", no } : c ? { role: "student", className: c } : { role: "student" });
         } catch (e) {
           tbl.innerHTML = `<tbody><tr><td class="empty">${esc2(e.message)}</td></tr></tbody>`;
           return;
@@ -3528,6 +3524,7 @@
         if (my !== seq) return;
         tbl.innerHTML = `<thead><tr><th>學號</th><th>姓名</th><th>暱稱</th><th>班級</th><th>Gmail</th><th>狀態</th><th>最後登入</th><th></th></tr></thead><tbody>
       ${list.map((a) => `<tr><td>${esc2(a.studentNo)}</td><td><div class="who">${avatarHTML(a.name, "xs", a.photo)}${esc2(a.name)}</div></td><td>${esc2(a.nickname || "—")}</td><td>${esc2(a.className)}</td><td>${esc2(a.email || "—")}</td><td>${statusHTML(a)}</td><td>${fmtTime(a.lastLoginAt)}</td><td>${accountActions(a)}</td></tr>`).join("") || '<tr><td colspan="8" class="empty">沒有符合的學生</td></tr>'}</tbody>`;
+        box.querySelector("#scount").textContent = list.length ? `共 ${list.length} 位學生` : "";
       };
       let t = null;
       box.querySelector("#acls").onchange = () => {
@@ -3753,7 +3750,7 @@
       <div class="panel">
         <div class="sec-head"><h2>📊 學習分析</h2>
           <div class="row wrap">
-            <select id="fclass"><option value="">選擇班級</option>${classes2.map((c) => `<option>${esc2(c)}</option>`).join("")}</select>
+            <select id="fclass"><option value="">全校</option>${classes2.map((c) => `<option>${esc2(c)}</option>`).join("")}</select>
             <select id="froom"><option value="">全部教室</option>${rooms.map((r) => `<option value="${esc2(r.code)}">${esc2(r.name)}（#${esc2(r.code)}）</option>`).join("")}</select>
             <select id="fdays">${[[7, "最近 7 天"], [30, "最近 30 天"], [90, "最近 90 天"], [365, "最近一年"]].map(([d, t]) => `<option value="${d}" ${d === 30 ? "selected" : ""}>${t}</option>`).join("")}</select>
             <button class="btn ghost sm" id="expsum">匯出學生總表 CSV</button>
@@ -3769,12 +3766,6 @@
       let rows = [], data = null, seq = 0;
       const compute = async () => {
         const my = ++seq;
-        if (!fc.value && !fr.value) {
-          rows = [];
-          data = null;
-          body.innerHTML = '<p class="empty">請先選擇班級或教室。<br><small>（每次查詢大約讀取「學生人數 × 3 ＋ 期間內場數」列資料）</small></p>';
-          return;
-        }
         body.innerHTML = loadingHTML("統計中…");
         try {
           data = await analytics({ className: fc.value, roomId: fr.value, days: Number(fd.value) });

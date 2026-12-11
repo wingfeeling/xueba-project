@@ -379,6 +379,16 @@ ok(r.status === 403, '老師不能匯入老師帳號');
 r = await call('POST', 'accounts/teachers', { records: [{ username: 'lin', name: '別校' }] }, X2);
 ok(r.created?.length === 1 && (await login('abc', 'lin', 'lin-init-2')).token, '別校可以有同名帳號，不影響這間學校');
 
+console.log('── 沒選班級：全校學生');
+r = await call('GET', 'accounts?role=student', null, REG);
+ok(r.accounts?.length >= 2 && r.accounts.every(x => x.role === 'student' && x.schoolId === r.accounts[0].schoolId) && r.accounts.some(x => x.studentNo === '11201'), '帳號管理沒選班級：列出全校學生，不含老師');
+r = await call('GET', 'accounts?role=student', null, X2);
+ok(Array.isArray(r.accounts) && !r.accounts.some(x => x.studentNo === '11201'), '別校看不到這間學校的學生');
+r = await call('GET', 'analytics?days=30', null, T);
+ok(r.students?.some(x => x.studentNo === '11201') && r.stats && Array.isArray(r.battles), '學習分析沒選班級、教室：列出全校學生');
+r = await call('GET', 'analytics?days=30', null, X2);
+ok(Array.isArray(r.students) && !r.students.some(x => x.studentNo === '11201'), '學習分析全校只含自己學校');
+
 console.log('── 密碼錯太多次');
 for (let i = 0; i < 8; i++) await login('abc', '11202', 'bad' + i);
 r = await login('abc', '11202', 'stu-pass-2');
