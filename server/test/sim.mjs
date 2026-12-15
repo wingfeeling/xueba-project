@@ -1,8 +1,8 @@
 // ─────────────────────────────────────────────────────────────
 // 模擬兩台裝置連線對戰（需先啟動本機伺服器：npm run dev）
 //   node test/sim.mjs [伺服器網址，預設 http://127.0.0.1:8787]
-// 會檢查：登入驗證、非玩家擋下、題目不含答案、一回合一張攻擊牌、
-//         回合結束公布答案、超時判定、打到分出勝負、結束後寫入的紀錄。
+// 會檢查：登入驗證、非玩家擋下、題目不含答案、雙方同時作答、作答結果只給自己、
+//         一方先結束另一方時間縮短、一起結算、超時判定、打到分出勝負、結束後寫入的紀錄。
 // ─────────────────────────────────────────────────────────────
 import WebSocket from 'ws';
 
@@ -58,7 +58,7 @@ const SUPER = (await call('POST', 'auth/login', { school: '', username: 'boss', 
 const sch = 'sim' + Date.now().toString(36).slice(-5);
 const reg = (await call('POST', 'schools', { code: sch, name: '模擬高中', regUsername: 'reg', regName: '註冊組' }, SUPER)).registrar;
 const REG = await firstLogin(sch, 'reg', reg.code, 'reg-pass-1');
-await call('PUT', 'settings', { hpMul: 10, subjectCount: 5, defMul: 0.5, handSize: 7, handMin: 3, handMax: 10, turnSeconds: 20, revealSeconds: 2 }, REG);
+await call('PUT', 'settings', { hpMul: 10, subjectCount: 5, defMul: 0.5, handSize: 7, handMin: 3, handMax: 10, turnSeconds: 20, lastCallSeconds: 10, revealSeconds: 2 }, REG);
 const imp = await call('POST', 'grades', { records: [
   { studentNo: '11201', name: '陳冠宇', className: '一年一班', chinese: 82, english: 76, math: 91, total: 412 },
   { studentNo: '11202', name: '林欣妤', className: '一年一班', chinese: 90, english: 95, math: 64, total: 430 },
@@ -107,77 +107,91 @@ const p0 = P[0].view.P[0];
 ok(p0.hpLv === 9 && p0.atkLv === 8 && p0.defLv === 10 && p0.hpPct === 100, '等級照分數：平均 82.4 → 血 Lv.9、(82+76)÷2=79 → 攻 Lv.8、數學 91 → 防 Lv.10');
 ok(!has(P[0].view, 'hp') && !has(P[0].view, 'atk') && !has(P[0].view, 'def') && !has(P[0].view, 'dmgDealt'), '畫面資料裡沒有血量、攻擊、防禦、傷害的數字');
 
-console.log('▶ 4. 出牌規則');
-let me = P[0].view.turn, cur = P[me], other = P[1 - me];
+console.log('▶ 4. 同時作答');
 await sleep(300);
-const atks = cur.view.P[me].hand.filter(c => c.type === 'atk');
-cur.send({ t: 'answer', card: atks[0].id, k: 0 });
-ok((await cur.wait(m => m.t === 'error')).code === 'not_open', '沒有點開卡牌就直接作答 → 擋下');
-other.send({ t: 'open', card: atks[0].id });
-ok((await other.wait(m => m.t === 'error')).code === 'not_your_turn', '不是自己的回合不能出牌');
-cur.send({ t: 'open', card: atks[0].id });
-await cur.wait(m => m.t === 'opened');
-const seen = await other.wait(m => m.t === 'oppOpen');
-ok(seen.card.q.text && !has(seen, 'answer'), '對手看得到「正在作答」的題目，但沒有答案');
-cur.send({ t: 'answer', card: atks[0].id, k: 1 });
-const up = await cur.wait(m => m.t === 'update');
-const ev = up.events.find(e => e.e === 'card');
-ok(ev && typeof ev.answer === 'number', `作答後公布結果（${ev.ok ? '答對' : '答錯'}，正解 ${'ABCD'[ev.answer]}）`);
-ok(ev.dmg === undefined && ev.atk === undefined && ev.block === undefined, '攻擊結果沒有傷害數字');
-const atk2 = cur.view.P[me].hand.find(c => c.type === 'atk');
-if (atk2) {
-  cur.send({ t: 'open', card: atk2.id });
-  ok((await cur.wait(m => m.t === 'error')).code === 'atk_used', '同一回合第二張攻擊牌 → 擋下');
-}
-cur.send({ t: 'end' });
-const te = (await other.wait(m => m.t === 'update' && m.events.some(e => e.e === 'turnEnd'))).events.find(e => e.e === 'turnEnd');
-ok(te.reveal.length === 1 && typeof te.reveal[0].q.answer === 'number' && te.revealSeconds === 2, '回合結束：公布本回合 1 題的答案（模擬設定 2 秒）');
-const nextP = other.view.turn;
-ok(nextP === 1 - me, '換對手的回合');
-other.send({ t: 'open', card: other.view.P[nextP].hand[0].id });
-ok((await other.wait(m => m.t === 'error')).code === 'revealing', '公布答案的時間內，對手還不能出牌');
+const [X, Y] = P;
+const hx = X.view.P[0].hand, hy = Y.view.P[1].hand;
+const ax = hx.find(c => c.type === 'atk'), ay = hy.find(c => c.type === 'atk');
+X.send({ t: 'answer', card: ax.id, k: 0 });
+ok((await X.wait(m => m.t === 'error')).code === 'not_open', '沒有點開卡牌就直接作答 → 擋下');
+// 雙方同時點開、同時作答
+const [ox, oy] = await Promise.all([X.req({ t: 'open', card: ax.id }, m => m.t === 'opened' || m.t === 'error'), Y.req({ t: 'open', card: ay.id }, m => m.t === 'opened' || m.t === 'error')]);
+ok(ox.t === 'opened' && oy.t === 'opened', '雙方同一時間都能點開自己的牌（不用輪流）');
+await sleep(200);
+ok(!X.inbox.some(m => m.t === 'oppOpen') && !Y.inbox.some(m => m.t === 'oppOpen'), '對手看不到你點開了哪張牌');
+const hpBefore = X.view.P[1].hpPct;
+X.inbox.length = 0; Y.inbox.length = 0;
+X.send({ t: 'answer', card: ax.id, k: 1 });
+const ux = await X.wait(m => m.t === 'update');
+const uy = await Y.wait(m => m.t === 'update');
+const ev = ux.events.find(e => e.e === 'card');
+ok(ev && typeof ev.answer === 'number', `作答後馬上知道對錯（${ev.ok ? '答對' : '答錯'}，正解 ${'ABCD'[ev.answer]}）`);
+ok(!uy.events.some(e => e.e === 'card') && uy.events.some(e => e.e === 'oppPlayed') && !has(uy, 'answer') && uy.view.P[0].played === undefined && uy.view.P[0].playedCount === 1, '對手只收到「出了 1 張」，看不到題目、對錯和答案');
+ok(X.view.P[0].played.length === 1 && X.view.P[0].played[0].id === ax.id && typeof X.view.P[0].played[0].ok === 'boolean', '答過的牌放在「這回合已出」，標示對錯（畫面會移到最前面）');
+ok(X.view.P[1].hpPct === hpBefore, '還沒結算，不扣血');
+const ry = await Y.req({ t: 'answer', card: ay.id, k: 0 }, m => m.t === 'update' || m.t === 'error');
+ok(ry.t === 'update', '乙同一回合也能作答');
+const ax2 = X.view.P[0].hand.find(c => c.type === 'atk');
+if (ax2) ok((await X.req({ t: 'open', card: ax2.id }, m => m.t === 'error')).code === 'atk_used', '每人每回合第二張攻擊牌 → 擋下');
+const dl0 = X.view.deadline;
+await X.req({ t: 'end' }, m => m.t === 'update');
+const de = await Y.wait(m => m.t === 'update' && m.events.some(e => e.e === 'done'));
+ok(Y.view.deadline < dl0 && Y.view.deadline - Y.view.serverNow <= 10_000 + 500, '甲先按回合結束 → 乙剩下的時間縮短（模擬設定 10 秒）');
+ok((await X.req({ t: 'open', card: X.view.P[0].hand[0].id }, m => m.t === 'error')).code === 'done', '已經結束的人不能再出牌');
+void de;
+await Y.req({ t: 'end' }, m => m.t === 'update' && m.events.some(e => e.e === 'roundEnd'));
+const re = (await X.wait(m => m.t === 'update' && m.events.some(e => e.e === 'roundEnd'))).events.find(e => e.e === 'roundEnd');
+ok(re.reveal.length === 2 && re.reveal.some(h => h.pi === 0) && re.reveal.some(h => h.pi === 1) && re.revealSeconds === 2, '雙方都結束 → 一起結算，公布雙方的題目和答案（模擬設定 2 秒）');
+ok(re.clash.length === 2 && re.clash.every(r => !has(r, 'dmg')), '結算結果只有攻擊、防禦、技能的星級與打中的程度，沒有數字');
+ok(X.view.turnNo === 2 && !X.view.P[0].done && !X.view.P[1].done, '進入第 2 回合，雙方重新作答');
+ok((await X.req({ t: 'open', card: X.view.P[0].hand[0].id }, m => m.t === 'error' || m.t === 'opened')).code === 'revealing', '公布答案的時間內，誰都還不能出牌');
 
 console.log('▶ 5. 超時判定（回合 20 秒，模擬時縮短）');
-cur.send({ t: 'tick' });
-await cur.wait(m => m.t === 'state');
-ok(cur.view.turn === nextP, '時間還沒到就回報超時 → 伺服器不理會');
-await sleep(Math.max(0, other.view.revealUntil - other.view.serverNow) + 100);
-const idleCard = other.view.P[nextP].hand[0];
-await other.req({ t: 'open', card: idleCard.id }, m => m.t === 'opened');   // 點開題目後不作答
-const waitMs = other.view.deadline - other.view.serverNow + 300;
-console.log(`    （等待 ${Math.round(waitMs / 1000)} 秒，讓 ${other.view.P[nextP].name} 的回合超時）`);
+X.send({ t: 'tick' });
+await X.wait(m => m.t === 'state');
+ok(X.view.turnNo === 2, '時間還沒到就回報超時 → 伺服器不理會');
+await sleep(Math.max(0, X.view.revealUntil - X.view.serverNow) + 100);
+await X.req({ t: 'sync' }, m => m.t === 'state'); await Y.req({ t: 'sync' }, m => m.t === 'state');
+const idleCard = Y.view.P[1].hand[0];
+await Y.req({ t: 'open', card: idleCard.id }, m => m.t === 'opened');   // 乙點開題目後不作答
+await X.req({ t: 'end' }, m => m.t === 'update');
+const waitMs = Y.view.deadline - Y.view.serverNow + 300;
+console.log(`    （等待 ${Math.round(waitMs / 1000)} 秒，讓乙的時間用完）`);
 await sleep(waitMs);
-const tu = await cur.req({ t: 'tick' }, m => m.t === 'update' && m.events.some(e => e.e === 'turnEnd'));
-const tev = tu.events.find(e => e.e === 'turnEnd');
-ok(tev.reason === 'timeout' && cur.view.turn === me, '時間到 → 視為放棄攻擊，換回來');
-ok(tev.reveal.length === 1 && tev.reveal[0].timeout, '題目開著沒答完 → 記為「未作答」並公布答案');
+const tu = await X.req({ t: 'tick' }, m => m.t === 'update' && m.events.some(e => e.e === 'roundEnd'));
+const tev = tu.events.find(e => e.e === 'roundEnd');
+ok(tev.reason === 'timeout' && X.view.turnNo === 3, '甲已結束、乙時間到還沒按 → 一起結算，進入第 3 回合');
+ok(tev.reveal.length === 1 && tev.reveal[0].timeout && tev.reveal[0].pi === 1, '乙開著沒答完的題目 → 記為「未作答」並公布答案');
 
-console.log('▶ 6. 打到分出勝負');
+console.log('▶ 6. 打到分出勝負（雙方同時出牌）');
 let rounds = 0;
 const learned = new Map();   // 從公布的答案學起來（模擬程式本身拿不到答案）
-while (!P[0].view.over && rounds < 300) {
-  rounds++;
-  await P[0].req({ t: 'sync' }, m => m.t === 'state');
-  if (P[0].view.over) break;
-  const t = P[0].view.turn, c = P[t];
-  await sleep(Math.max(0, P[0].view.revealUntil - P[0].view.serverNow) + 50);
+for (const c of P) c.ws.on('message', d => { const m = JSON.parse(d.toString()); for (const e of m.events || []) if (e.e === 'roundEnd') for (const h of e.reveal) learned.set(h.q.text, h.q.answer); });
+async function playRound(c, pi) {
   await c.req({ t: 'sync' }, m => m.t === 'state');
-  const hand = c.view.P[t].hand;
+  if (c.view.over) return;
+  await sleep(Math.max(0, c.view.revealUntil - c.view.serverNow) + 50);
+  await c.req({ t: 'sync' }, m => m.t === 'state');
+  const turn = c.view.turnNo;
+  const hand = c.view.P[pi].hand;
   const plays = [hand.find(x => x.type === 'def'), hand.find(x => x.type === 'skl'), hand.find(x => x.type === 'atk')].filter(Boolean);
   for (const card of plays) {
-    if (c.view.over) break;
+    if (c.view.over || c.view.turnNo !== turn) return;
     const r = await c.req({ t: 'open', card: card.id }, m => m.t === 'opened' || m.t === 'error');
-    if (r.t === 'error') { console.log('    open error', r.code); continue; }
-    // 模擬程式拿不到答案（伺服器不給）：沒看過的題目隨機猜，看過答案的就答對
+    if (r.t === 'error') continue;
     const k = learned.has(card.q.text) ? learned.get(card.q.text) : Math.floor(Math.random() * 4);
-    const ra = await c.req({ t: 'answer', card: card.id, k }, m => m.t === 'update' || m.t === 'error');
-    const ce = ra.events?.find(e => e.e === 'card'); if (ce) learned.set(card.q.text, ce.answer);
-    if (ra.t === 'error') console.log('    answer error', ra);
+    await c.req({ t: 'answer', card: card.id, k }, m => m.t === 'update' || m.t === 'error');
   }
-  if (!c.view.over) { const re = await c.req({ t: 'end' }, m => m.t === 'update' || m.t === 'error'); if (re.t === 'error') console.log('    end error', re); }
+  if (!c.view.over && c.view.turnNo === turn) await c.req({ t: 'end' }, m => m.t === 'update' || m.t === 'error');
+}
+while (!P[0].view.over && rounds < 200) {
+  rounds++;
+  await Promise.all([playRound(P[0], 0), playRound(P[1], 1)]);   // 雙方同時作答
+  await sleep(100);
+  await P[0].req({ t: 'sync' }, m => m.t === 'state');
 }
 const v = P[0].view;
-ok(v.over && v.winner >= 0, `第 ${v.turnNo} 回合分出勝負：${v.P[v.winner]?.name} 獲勝（血量 ${v.P[0].hpPct}% vs ${v.P[1].hpPct}%）`);
+ok(v.over && (v.winner >= 0 || v.endReason === 'draw'), `第 ${v.turnNo} 回合分出勝負：${v.P[v.winner]?.name} 獲勝（血量 ${v.P[0].hpPct}% vs ${v.P[1].hpPct}%）`);
 ok(v.log.every(l => !/\d{2,}/.test(l.text)), '對戰紀錄文字裡沒有傷害或血量數字');
 await sleep(300);
 ok(Array.isArray(P[0].review) && P[0].review.length === v.P[0].answered + v.P[1].answered, `結算可回顧全場 ${P[0].review.length} 題（含答案）`);
@@ -186,7 +200,7 @@ console.log('▶ 7. 寫進資料庫的紀錄');
 await sleep(500);
 const rec = await (await fetch(`${BASE}/dev/record/${battleId}`)).json();
 ok(rec && rec.answers.length === P[0].review.length, `對戰紀錄含每一題作答（${rec?.answers.length} 筆）`);
-ok(rec.players.every(p => ['win', 'lose'].includes(p.result)), '雙方勝負已記錄');
+ok(rec.players.every(p => ['win', 'lose'].includes(p.result)) || rec.endReason === 'draw', '雙方勝負已記錄');
 ok(rec.answers.some(a => a.timeout), '超時未作答也有記錄');
 const totalCorrect = rec.answers.filter(a => a.correct).length;
 ok(totalCorrect === v.P[0].correct + v.P[1].correct, `答對題數一致（${totalCorrect} 題）`);

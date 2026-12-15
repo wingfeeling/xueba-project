@@ -15,7 +15,8 @@ export const NUM_SETTINGS = {
   handSize: 7,      // 預設手牌
   handMin: 3,       // 技能影響後的手牌下限
   handMax: 10,      // 技能影響後的手牌上限
-  turnSeconds: 60,  // 每回合秒數
+  turnSeconds: 120, // 每回合秒數（雙方同時作答）
+  lastCallSeconds: 60, // 一方先按「回合結束」後，另一方最多還剩幾秒
   revealSeconds: 5, // 回合結束後看答案的秒數
 };
 /** 科目設定（註冊組設定全校預設；老師可以在自己的教室另外設定） */

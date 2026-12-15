@@ -52,14 +52,14 @@ console.log('▶ 對戰中更新');
 {
   const g = E.createGame({ players: [player({}), player({}, { uid: 'v', studentNo: 's2', ai: true })], bank: { questions: qs }, settings: {}, now: 0, rng: rng32(3) });
   const qmap = new Map(qs.map(q => [q.id, q]));
-  const pi = g.turn, p = g.P[pi];
+  const pi = 0, p = g.P[pi];
   const c = p.hand[0];
   E.answerCard(g, qmap, pi, c.id, 0, 0, 100);
   ok(p.mw[c.qid] === (pi === 0 ? 1 : undefined) || (p.ai && !Object.keys(p.mw).length), p.ai ? '電腦對手不記熟練度' : '答對後這題變成等級 1');
   const p0 = g.P[0];
   if (!p0.ai) {
     p0.mw['b:q1'] = 3;
-    const g2 = g; g2.turn = 0; g2.revealUntil = 0; g2.deadline = 1e12;
+    const g2 = g; g2.revealUntil = 0; g2.deadline = 1e12;
     const c2 = { id: 'cx', type: 'def', star: 2, qid: 'b:q1' }; p0.hand.push(c2);
     E.answerCard(g2, qmap, 0, 'cx', 2, 0, 200);   // 答錯
     ok(p0.mw['b:q1'] === 1, '答錯後等級 3 → 1');
@@ -67,7 +67,7 @@ console.log('▶ 對戰中更新');
     E.recordTimeout(g2, qmap, 0, 'cy', 0, 300);
     ok(!('b:q2' in p0.mw), '時間到算答錯，等級 0 不另外記');
   }
-  const ai = g.P[1]; ai.hand.push({ id: 'cz', type: 'def', star: 2, qid: 'b:q3' }); g.turn = 1;
+  const ai = g.P[1]; ai.hand.push({ id: 'cz', type: 'def', star: 2, qid: 'b:q3' });
   E.answerCard(g, qmap, 1, 'cz', 0, 0, 400);
   ok(!Object.keys(ai.mw).length, '電腦對手作答不影響熟練度');
 }

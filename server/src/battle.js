@@ -1,7 +1,8 @@
 // ─────────────────────────────────────────────────────────────
 // 對戰房間（每場對戰一個）：雙方用 WebSocket 連進來，所有判分與計算都在這裡。
 // 省寫入的設計：
-//   • 對戰狀態只存在房間自己的儲存空間（每次作答／換回合寫 1 筆），不碰資料庫
+//   • 雙方同時作答；一方按「回合結束」，另一方剩下的時間縮短；回合結束時一起結算
+//   • 對戰狀態只存在房間自己的儲存空間（每次作答／結算寫 1 筆），不碰資料庫
 //   • 「點開題目的時間」記在 WebSocket 附帶資料，不寫儲存
 //   • 計時不用鬧鐘：由雙方畫面在時間到時通知，伺服器用自己的時鐘確認
 //   • 對戰結束才把整場紀錄一次寫進 D1 資料庫（同一批寫入）
@@ -90,12 +91,13 @@ export class BattleRoom extends DurableObject {
       bank: { questions }, settings: roomSettings(settings, roomDoc, room), now,   // 學校設定 + 教室自訂科目、答題時間
     });
     this.g.aiIndex = ai ? 1 : -1;
+    if (ai) this.planAI(now + 1500);
     // 開局給雙方 15 秒連線的時間
     this.g.deadline = now + 15_000 + this.g.S.turnSeconds * 1000;
     this.g.rows = 5;   // 下面這次 put 有 4 個鍵＋1 個鬧鐘
     // mast：開局時的熟練度原始資料（含這場沒抽到的題目），結束時合併寫回
     await this.ctx.storage.put({ g: this.g, meta: this.meta, bank: questions, mast: Object.fromEntries(mast) });
-    if (ai) await this.armAI(now + 4000);
+    if (ai) await this.armAI();
     else await this.ctx.storage.setAlarm(now + SAFETY_ALARM_MS);
     return { ok: true };
   }
@@ -128,12 +130,14 @@ export class BattleRoom extends DurableObject {
   }
   review() { return this.g.history.map(h => E.reviewItem(h, this.qmap)); }
 
+  /** 送出事件；有 to 的事件只送給那位玩家（自己的作答結果不讓對手看到） */
   broadcast(events) {
     const now = Date.now();
     for (const ws of this.ctx.getWebSockets()) {
       const a = ws.deserializeAttachment();
+      const mine = events.filter(e => e.to === undefined || e.to === a.pi).map(({ to, ...e }) => e);
       try {
-        ws.send(JSON.stringify({ t: 'update', events, view: E.viewFor(this.g, this.qmap, a.pi, now), review: this.g.over ? this.review() : undefined }));
+        ws.send(JSON.stringify({ t: 'update', events: mine, view: E.viewFor(this.g, this.qmap, a.pi, now), review: this.g.over ? this.review() : undefined }));
       } catch { }
     }
   }
@@ -159,16 +163,13 @@ export class BattleRoom extends DurableObject {
         case 'sync':
           return reply({ t: 'state', view: E.viewFor(g, this.qmap, pi, now), online: this.online(), review: g.over ? this.review() : undefined });
 
-        case 'open': {     // 點開卡牌：只記時間，不寫儲存
+        case 'open': {     // 點開卡牌：只記時間，不寫儲存（同時作答，對手看不到你點了哪張）
           const c = E.openCard(g, pi, String(m.card), now);
           ws.serializeAttachment({ ...a, open: { card: c.id, at: now } });
-          const pub = E.publicCard(c, this.qmap);
-          for (const o of this.ctx.getWebSockets('p' + (1 - pi))) try { o.send(JSON.stringify({ t: 'oppOpen', card: pub })); } catch { }
           return reply({ t: 'opened', card: c.id });
         }
         case 'cancel':
           ws.serializeAttachment({ ...a, open: null });
-          for (const o of this.ctx.getWebSockets('p' + (1 - pi))) try { o.send(JSON.stringify({ t: 'oppCancel' })); } catch { }
           return;
 
         case 'answer': {
@@ -176,23 +177,25 @@ export class BattleRoom extends DurableObject {
           if (!op) return reply({ t: 'error', code: 'not_open', msg: '請先點開這張卡牌' });
           const events = E.answerCard(g, this.qmap, pi, op.card, Number(m.k), op.at, now);
           this.clearOpen(pi);
-          g.missed = [0, 0];
+          (g.missed = g.missed || [0, 0])[pi] = 0;
           await this.save();
           this.broadcast(events);
           if (g.over) await this.finalize();
           return;
         }
         case 'end': {
-          const events = E.endTurn(g, this.qmap, pi, 'end', now);
-          this.clearOpen(pi);
+          if (this.openOf(pi)) return reply({ t: 'error', code: 'q_open', msg: '請先回答或關掉開著的題目' });
+          const events = E.endTurn(g, this.qmap, pi, now);
+          (g.missed = g.missed || [0, 0])[pi] = 0;
+          if (this.isAI && events.some(e => e.e === 'roundStart')) this.planAI();   // 先排好電腦的牌再存，房間被清出記憶體後也接得上
           await this.save();
           this.broadcast(events);
+          if (g.over) return this.finalize();
           if (this.isAI) await this.armAI();
           return;
         }
         case 'tick': {     // 任一方回報「時間到了」→ 伺服器自己確認
-          if (g.over || now < g.deadline) return reply({ t: 'state', view: E.viewFor(g, this.qmap, pi, now), online: this.online() });
-          if (this.isAI && g.turn === g.aiIndex) return;   // 電腦的回合由伺服器自己推進
+          if (g.over || now < g.deadline || now < g.revealUntil) return reply({ t: 'state', view: E.viewFor(g, this.qmap, pi, now), online: this.online() });
           return this.doTimeout(now);
         }
         case 'quit':
@@ -208,16 +211,22 @@ export class BattleRoom extends DurableObject {
     }
   }
 
-  /** 時間到：開著的題目記為未作答，換下一位；不在線上的一方連續兩回合超時 → 判定離線落敗 */
+  /** 時間到：還開著的題目記為未作答，雙方一起結算；不在線上又沒按結束的一方連續兩回合超時 → 判定離線落敗 */
   async doTimeout(now) {
-    const g = this.g, cur = g.turn;
-    const op = this.openOf(cur);
-    if (op) E.recordTimeout(g, this.qmap, cur, op.card, op.at, now);
-    this.clearOpen(cur);
+    const g = this.g;
+    if (g.over || now < g.deadline || now < g.revealUntil) return;
+    const on = this.online();
     g.missed = g.missed || [0, 0];
-    if (!this.online()[cur]) g.missed[cur]++;
-    const events = E.endTurn(g, this.qmap, cur, 'timeout', now);
-    if (g.missed[cur] >= 2) E.forfeit(g, cur, 'abandon', now);
+    for (const pi of [0, 1]) {
+      const op = pi === g.aiIndex ? g.aiOpen : this.openOf(pi);
+      if (op) E.recordTimeout(g, this.qmap, pi, op.card, op.at, now);
+      this.clearOpen(pi);
+      if (!g.P[pi].done && !on[pi]) g.missed[pi]++;
+    }
+    g.aiOpen = null;
+    const events = E.checkTimeout(g, this.qmap, now) || [];
+    if (!g.over) { const gone = [0, 1].find(pi => g.missed[pi] >= 2); if (gone !== undefined) E.forfeit(g, gone, 'abandon', now); }
+    if (this.isAI && !g.over) this.planAI();
     await this.save();
     this.broadcast(events);
     if (g.over) return this.finalize();
@@ -225,19 +234,39 @@ export class BattleRoom extends DurableObject {
   }
 
   // ── 電腦對手（只在對戰電腦時使用）──
-  /** 設定下一次鬧鐘：輪到電腦 → 公布答案後開始出牌；輪到學生 → 時間到時由伺服器判定超時 */
-  armAI(at) {
-    const g = this.g, now = Date.now();
-    if (g.over) return;
-    if (at === undefined) at = g.turn === g.aiIndex ? Math.max(now, g.revealUntil) + 1200 : g.deadline + 2500;
-    g.rows = (g.rows || 0) + 1;   // 設定鬧鐘也算 1 筆寫入
-    return this.ctx.storage.setAlarm(at);
+  // 電腦和學生同時作答：每回合開始時決定要出哪幾張，每張想幾秒（星級越高想越久），出完就按回合結束。
+  /** 新回合開始時排好電腦要出的牌；start：第一個動作最早的時間 */
+  planAI(start) {
+    const g = this.g, p = g.P[g.aiIndex];
+    if (!p || g.over) return;
+    const plan = [];
+    const def = p.hand.filter(c => c.type === 'def').sort((a, b) => b.star - a.star)[0];
+    if (def && Math.random() < 0.75) plan.push(def.id);
+    const sk = p.hand.find(c => c.type === 'skl');
+    if (sk && Math.random() < 0.6) plan.push(sk.id);
+    const atks = p.hand.filter(c => c.type === 'atk').sort((a, b) => b.star - a.star);
+    if (atks.length) plan.push((Math.random() < 0.6 ? atks[0] : atks[Math.floor(Math.random() * atks.length)]).id);
+    // 攻擊牌放中間或最後，順序有點變化
+    if (plan.length > 1 && Math.random() < 0.5) plan.reverse();
+    g.aiPlan = plan; g.aiOpen = null;
+    g.aiNext = Math.max(start || 0, g.revealUntil) + 2500 + Math.floor(Math.random() * 2500);
   }
 
-  /** 電腦出一步：每次鬧鐘只做一個動作（翻開一張牌／作答／結束回合），學生的畫面才看得到過程 */
+  /** 設定下一次鬧鐘：電腦的下一個動作，或這回合的截止時間（取早的） */
+  armAI() {
+    const g = this.g;
+    if (g.over) return;
+    const times = [g.deadline + 1500];
+    if (!g.P[g.aiIndex].done) times.push(g.aiNext || Math.max(Date.now(), g.revealUntil) + 2000);
+    g.rows = (g.rows || 0) + 1;   // 設定鬧鐘也算 1 筆寫入
+    return this.ctx.storage.setAlarm(Math.max(Date.now() + 200, Math.min(...times)));
+  }
+
+  /** 電腦出一步：每次鬧鐘只做一個動作（翻開一張牌／作答／結束回合） */
   async aiStep(now) {
     const g = this.g, ai = g.aiIndex, p = g.P[ai];
-    if (now < g.revealUntil) return this.armAI(g.revealUntil + 1200);
+    if (p.done || g.over) return this.armAI();
+    if (now < g.revealUntil) { g.aiNext = Math.max(g.aiNext || 0, g.revealUntil + 2000); return this.armAI(); }
     if (g.aiOpen) {
       const c = p.hand.find(x => x.id === g.aiOpen.card), q = c && this.qmap.get(c.qid);
       const at = g.aiOpen.at; g.aiOpen = null;
@@ -246,34 +275,26 @@ export class BattleRoom extends DurableObject {
         const wrong = [0, 1, 2, 3].filter(k => k !== q.answer);
         const chosen = Math.random() < prob ? q.answer : wrong[Math.floor(Math.random() * 3)];
         const events = E.answerCard(g, this.qmap, ai, c.id, chosen, at, now);
+        g.aiNext = now + 1200 + Math.floor(Math.random() * 1800);
         await this.save();
         this.broadcast(events);
-        if (g.over) return this.finalize();
-        return this.armAI(now + 1600);
+        return this.armAI();
       }
     }
-    if (g.aiPlanTurn !== g.turnNo) {   // 每回合開始時決定要出哪幾張
-      const plan = [];
-      const def = p.hand.filter(c => c.type === 'def').sort((a, b) => b.star - a.star)[0];
-      if (def && Math.random() < 0.75) plan.push(def.id);
-      const sk = p.hand.find(c => c.type === 'skl');
-      if (sk && Math.random() < 0.6) plan.push(sk.id);
-      const atks = p.hand.filter(c => c.type === 'atk').sort((a, b) => b.star - a.star);
-      if (atks.length) plan.push((Math.random() < 0.6 ? atks[0] : atks[Math.floor(Math.random() * atks.length)]).id);
-      g.aiPlan = plan; g.aiPlanTurn = g.turnNo;
-    }
-    while (g.aiPlan.length) {
+    while (g.aiPlan && g.aiPlan.length) {
       const id = g.aiPlan.shift();
       const c = p.hand.find(x => x.id === id);
-      if (!c || (c.type === 'atk' && g.attackUsed)) continue;
+      if (!c || (c.type === 'atk' && p.attackUsed)) continue;
       g.aiOpen = { card: c.id, at: now };   // 翻牌只記在記憶體（省寫入）；幾秒後的鬧鐘接著作答
-      const pub = JSON.stringify({ t: 'oppOpen', card: E.publicCard(c, this.qmap) });
-      for (const ws of this.ctx.getWebSockets()) try { ws.send(pub); } catch { }
-      return this.armAI(now + 1800 + Math.floor(Math.random() * 1700));
+      g.aiNext = now + (g.P[1 - ai].done ? 1500 + Math.floor(Math.random() * 2000) : 3000 + c.star * 1000 + Math.floor(Math.random() * 3000));   // 學生已經結束 → 電腦答快一點
+      return this.armAI();
     }
-    const events = E.endTurn(g, this.qmap, ai, 'end', now);
+    const events = E.endTurn(g, this.qmap, ai, now);
+    g.aiNext = null;
+    if (events.some(e => e.e === 'roundStart')) this.planAI();
     await this.save();
     this.broadcast(events);
+    if (g.over) return this.finalize();
     return this.armAI();
   }
 
@@ -338,8 +359,9 @@ export class BattleRoom extends DurableObject {
       return;
     }
     if (this.isAI) {
-      if (g.turn === g.aiIndex) return this.aiStep(now);
-      if (now >= g.deadline) return this.doTimeout(now);
+      if (now >= g.deadline && now >= g.revealUntil) return this.doTimeout(now);
+      // 房間曾被清出記憶體時，翻牌、下一步的時間可能沒存到：鬧鐘響了就直接出下一步
+      if (!g.P[g.aiIndex].done && now >= g.revealUntil && (!g.aiNext || now >= g.aiNext - 50)) return this.aiStep(now);
       return this.armAI();
     }
     const on = this.online();

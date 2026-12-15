@@ -1044,6 +1044,9 @@
   async function addRegistrar(code, o) {
     return (await api("POST", `schools/${enc(code)}/registrars`, o)).account;
   }
+  var opsUsage = () => api("GET", "ops/usage");
+  var saveOps = (o) => api("PUT", "ops/settings", o);
+  var runCleanup = () => api("POST", "ops/cleanup");
   async function startAiBattle(room) {
     return (await api("POST", "battle/ai", { roomCode: room.code })).battleId;
   }
@@ -1133,10 +1136,13 @@
       document.body.appendChild(box);
     }, true);
   }
-  function cardHTML(c, { idx = "", disabled = false, big = false } = {}) {
+  function cardHTML(c, { idx = "", disabled = false, big = false, played = "", fresh = false } = {}) {
     const stars = "★".repeat(c.star) + "<i>" + "★".repeat(5 - c.star) + "</i>";
     const foot2 = c.type === "atk" ? `⚔ 攻擊 ${c.star}★` : c.type === "def" ? `🛡 防禦 ${c.star}★` : `${SKILLS[c.skill].icon} ${SKILLS[c.skill].name}`;
-    return `<button class="card t-${c.type} s${c.star}${disabled ? " disabled" : ""}${big ? " big" : ""}" data-idx="${idx}" type="button" title="${esc(c.type === "skl" ? SKILLS[c.skill].desc(c.star) : TYPE[c.type].name + "卡")}">
+    const pl = played ? ` played ${played === "ok" ? "ok" : "ng"}${fresh ? " fresh" : ""}` : "";
+    const tip = played ? played === "ok" ? "答對了：回合結束時發動" : "答錯了：這張牌不會發動" : c.type === "skl" ? SKILLS[c.skill].desc(c.star) : TYPE[c.type].name + "卡";
+    return `<button class="card t-${c.type} s${c.star}${disabled ? " disabled" : ""}${big ? " big" : ""}${pl}" data-idx="${idx}" type="button" title="${esc(tip)}"${played ? ' tabindex="-1"' : ""}>
+    ${played ? `<span class="c-mark">${played === "ok" ? "✔" : "✘"}</span>` : ""}
     <span class="c-type">${TYPE[c.type].ch}</span>
     <span class="c-star">${stars}</span>
     <span class="c-glyph">${c.type === "atk" ? "⚔" : c.type === "def" ? "🛡" : SKILLS[c.skill].icon}</span>
@@ -1172,7 +1178,7 @@
     <div class="p-row ${active ? "active" : ""}">
       ${avatarHTML(p.name, p.defStar ? "shielded" : "", p.photo)}
       <div class="p-info">
-        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${tag}</small>${active ? '<span class="your-turn">行動中</span>' : ""}${status}</div>
+        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${tag}</small>${status}</div>
         <div class="hpbar ${pct3 < 25 ? "low" : ""}" title="血量"><div class="hp-fill" style="width:${pct3}%"></div></div>
         <div class="p-stats">${levelHTML("hp", p.hpLv)}${levelHTML("atk", p.atkLv)}${levelHTML("def", p.defLv)}<span class="st">🂠 手牌 ${handCount}</span></div>
         <div class="effs">${chips.join("")}</div>
@@ -1247,17 +1253,21 @@
     ${q.explain ? `<div class="rv-ex">💡 ${esc(q.explain)}</div>` : ""}
   </li>`;
   }
-  function showReveal(layer, { turnNo, name, items, secs, chooser, isAlive = () => true }) {
+  function showReveal(layer, { turnNo, name, items, secs, chooser, groups, isAlive = () => true }) {
+    groups = groups || [{ name, items, chooser }];
+    const nOk = (list) => list.filter((h) => !h.timeout && h.chosen === h.q.answer).length;
     return new Promise((res) => {
-      const ok = items.filter((h) => !h.timeout && h.chosen === h.q.answer).length;
       layer.innerHTML = `
       <div class="reveal">
         <div class="rvl-top">
-          <div><div class="rvl-title">📖 第 ${turnNo} 回合・答案公布</div><div class="rvl-sub">${esc(name)} 本回合答對 <b>${ok}</b> / ${items.length} 題</div></div>
+          <div><div class="rvl-title">📖 第 ${turnNo} 回合・答案公布</div><div class="rvl-sub">${groups.map((g) => `${esc(g.name)} 答對 <b>${nOk(g.items)}</b> / ${g.items.length} 題`).join("　")}</div></div>
           <div class="rvl-count"><b>${Math.ceil(secs)}</b><span>秒</span></div>
         </div>
         <div class="rvl-bar"><i style="animation-duration:${secs}s"></i></div>
-        <ol class="rv-list">${items.map((h, k) => reviewItemHTML(h, k + 1, chooser)).join("")}</ol>
+        <div class="rvl-groups${groups.length > 1 ? " two" : ""}">${groups.map((g) => `
+          <section class="rvl-group">${groups.length > 1 ? `<h4>${esc(g.name)}</h4>` : ""}
+            ${g.items.length ? `<ol class="rv-list">${g.items.map((h, k) => reviewItemHTML(h, k + 1, g.chooser)).join("")}</ol>` : '<p class="empty">這回合沒有作答</p>'}
+          </section>`).join("")}</div>
       </div>`;
       layer.classList.add("open");
       const t0 = Date.now(), cnt = layer.querySelector(".rvl-count b");
@@ -1496,6 +1506,7 @@
     let offset = 0;
     let destroyed = false, animating = false, resultShown = false, lastTick = 0, lastTurnNo = 0;
     let qOpen = null;
+    let justPlayed = null;
     const queue = [];
     let timer = null;
     root.innerHTML = '<div class="online-wait panel"><div class="spinner"></div><p>連線到對戰房間…</p></div>';
@@ -1543,7 +1554,8 @@
     }
     const now = () => Date.now() + offset;
     const me2 = () => view.me, opp = () => 1 - view.me;
-    const myTurn = () => view && !view.over && view.turn === me2() && now() >= view.revealUntil;
+    const revealing = () => view && now() < view.revealUntil;
+    const myTurn = () => view && !view.over && !revealing() && !view.P[me2()].done && now() < view.deadline + 1500;
     async function pump() {
       if (animating || destroyed) return;
       animating = true;
@@ -1582,14 +1594,6 @@
         return render();
       }
       if (m.t === "opened") return showQuestion(m.card);
-      if (m.t === "oppOpen") {
-        $(".stage").innerHTML = `<div class="ai-play">${cardHTML(m.card, { big: true })}<div class="ai-think">${esc(view.P[opp()].name)} 作答中<i>.</i><i>.</i><i>.</i></div></div>`;
-        return;
-      }
-      if (m.t === "oppCancel") {
-        $(".stage").innerHTML = "";
-        return;
-      }
       if (m.t === "error") {
         if (qOpen && !qOpen.sent) closeQuestion();
         if (qOpen && qOpen.sent) {
@@ -1609,46 +1613,62 @@
     }
     async function playEvent(ev, nextView) {
       if (ev.e === "card") {
-        const mine = ev.pi === me2();
-        if (mine && qOpen) {
+        if (qOpen) {
           markAnswer($(".qlayer"), ev.chosen, ev.answer, ev.explain, false);
-          await sleep(ev.ok ? 1100 : 1900);
+          await sleep(ev.ok ? 1e3 : 1800);
           closeQuestion();
-        } else if (!mine) {
-          const st = $(".stage");
-          st.innerHTML = `<div class="ai-play">${cardHTML(ev.card, { big: true })}<div class="ai-think">${ev.ok ? '<b class="ok">答對！</b>' : '<b class="ng">答錯！</b>'}</div></div>`;
-          await sleep(900);
-          st.innerHTML = "";
         }
-        const c = ev.card;
-        if (!ev.ok) await FX.miss(c);
-        else if (c.type === "atk") {
-          await FX.attack(ev.pi, 1 - ev.pi, c.star, ev.hit, ev.shielded);
-          view.P[1 - ev.pi].hpPct = nextView.P[1 - ev.pi].hpPct;
-          render();
-        } else if (c.type === "def") await FX.shield(ev.pi, c.star);
-        else await FX.skill(c.skill === "jam" ? 1 - ev.pi : ev.pi, c.skill, c.star);
-      } else if (ev.e === "turnEnd") {
+        justPlayed = ev.card.id;
+      } else if (ev.e === "oppPlayed") {
+      } else if (ev.e === "done") {
+        if (ev.pi === opp() && !view.P[me2()].done) {
+          const left = Math.max(0, Math.round((ev.deadline - now()) / 1e3));
+          FX.banner(`${view.P[opp()].name} 已結束回合`, `你還剩 ${left} 秒作答`);
+        }
+      } else if (ev.e === "roundEnd") {
         closeQuestion();
         $(".stage").innerHTML = "";
+        view = { ...view, revealUntil: Number.MAX_SAFE_INTEGER };
+        render();
+        await playClash(ev, nextView);
         const left = (nextView.revealUntil - now()) / 1e3;
         if (ev.reveal.length && left > 0.3) {
-          view = { ...view, turn: -1 };
-          render();
+          const m = me2(), o = opp();
           await showReveal($(".qlayer"), {
             turnNo: ev.turnNo,
-            name: view.P[ev.pi].name,
-            items: ev.reveal,
             secs: left,
-            chooser: ev.pi === me2() ? "你選" : "對手選",
-            isAlive: () => !destroyed
+            isAlive: () => !destroyed,
+            groups: [
+              { name: "你", items: ev.reveal.filter((h) => h.pi === m), chooser: "你選" },
+              { name: view.P[o].name, items: ev.reveal.filter((h) => h.pi === o), chooser: "對手選" }
+            ]
           });
         }
-      } else if (ev.e === "turnStart") {
-        FX.banner(`第 ${ev.turnNo} 回合`, ev.pi === me2() ? "輪到你了！" : `${nextView.P[ev.pi].name} 的回合`);
+      } else if (ev.e === "roundStart") {
+        FX.banner(`第 ${ev.turnNo} 回合`, "雙方同時作答！");
       } else if (ev.e === "heal" && ev.healed) FX.heal(ev.pi);
       else if (ev.e === "quit") FX.toastIn(ev.pi === me2() ? "你離開了對戰" : "對手離開了對戰");
       else if (ev.e === "abandon") FX.toastIn("對手離線太久，對戰結束");
+    }
+    async function playClash(ev, nextView) {
+      const cl = ev.clash || [];
+      FX.banner(`第 ${ev.turnNo} 回合結算`, ev.reason === "timeout" ? "時間到！" : "雙方都結束了");
+      await sleep(900);
+      const defs = cl.filter((r) => r.def);
+      if (defs.length) await Promise.all(defs.map((r) => FX.shield(r.pi, r.def)));
+      const atks = cl.filter((r) => r.atk);
+      if (atks.length) {
+        await Promise.all(atks.map((r, k) => sleep(k * 250).then(() => FX.attack(r.pi, 1 - r.pi, r.atk.star, r.atk.hit, r.atk.shielded))));
+      } else {
+        FX.toastIn("雙方都沒有發動攻擊");
+        await sleep(900);
+      }
+      [0, 1].forEach((i) => {
+        view.P[i].hpPct = nextView.P[i].hpPct;
+      });
+      render();
+      const sk = cl.flatMap((r) => r.skills.map((s) => ({ ...s, pi: r.pi })));
+      for (const s of sk) await FX.skill(s.skill === "jam" ? 1 - s.pi : s.pi, s.skill, s.star);
     }
     function render() {
       if (!FX || destroyed || !view) return;
@@ -1657,17 +1677,25 @@
       top.dataset.p = o;
       bot.dataset.p = m;
       const off = '<span class="eff bad">📴 離線中</span>';
-      top.innerHTML = panelHTML(view.P[o], { active: view.turn === o, top: true, handCount: view.P[o].handCount, status: online[o] ? "" : off });
-      bot.innerHTML = panelHTML(view.P[m], { active: view.turn === m, top: false, handCount: view.P[m].hand.length });
-      const mine = myTurn();
-      $(".hand").innerHTML = view.P[m].hand.map((c) => cardHTML(c, { idx: c.id, disabled: !mine || c.type === "atk" && view.attackUsed })).join("");
+      const playing = !view.over && !revealing();
+      const prog = (p) => playing ? p.done ? '<span class="eff done">✅ 已結束回合</span>' : `<span class="eff skl">✍ 作答中・已出 ${p.playedCount || 0} 張</span>` : "";
+      top.innerHTML = panelHTML(view.P[o], { active: playing && !view.P[o].done, top: true, handCount: view.P[o].handCount, status: (online[o] ? "" : off) + prog(view.P[o]) });
+      bot.innerHTML = panelHTML(view.P[m], { active: playing && !view.P[m].done, top: false, handCount: view.P[m].hand.length, status: prog(view.P[m]) });
+      const mine = myTurn(), P = view.P[m];
+      const played = (P.played || []).map((c) => cardHTML(c, { idx: "", played: c.ok ? "ok" : "ng", fresh: c.id === justPlayed })).join("");
+      justPlayed = null;
+      $(".hand").innerHTML = played + P.hand.map((c) => cardHTML(c, { idx: c.id, disabled: !mine || c.type === "atk" && P.attackUsed })).join("");
       $(".hand").classList.toggle("waiting", !mine);
       fitHand(root);
-      $(".end-turn").disabled = !mine || !!qOpen;
+      const btn = $(".end-turn");
+      btn.disabled = !mine || !!qOpen;
+      btn.textContent = playing && P.done ? "已結束，等待對手…" : "回合結束 ▶";
       $(".turn-no").textContent = `第 ${view.turnNo} 回合`;
-      $(".turn-who").textContent = view.over ? "對戰結束" : view.turn < 0 ? "公布答案中" : `${view.P[view.turn].name} 行動中`;
-      $(".hint").innerHTML = view.over ? "" : view.turn < 0 || now() < view.revealUntil ? "📖 公布本回合答案中…" : !mine ? `等待 ${esc(view.P[o].name)} 出牌…` : view.attackUsed ? "已出攻擊牌，可繼續出防禦／技能牌，或按「回合結束」" : "點卡牌作答：每回合可出 <b>1 張攻擊牌</b>，防禦／技能牌不限";
+      $(".turn-who").textContent = view.over ? "對戰結束" : !playing ? "結算中" : view.P[o].done && !P.done ? "對手已結束！" : "雙方同時作答";
+      const lastCall = view.P[o].done && !P.done;
+      $(".hint").innerHTML = view.over ? "" : !playing ? "📖 結算、公布本回合答案中…" : P.done ? `你已結束這回合，等待 ${esc(view.P[o].name)} 作答…（對手最多再 ${view.lastCallSeconds || 60} 秒）` : lastCall ? `⏰ <b>${esc(view.P[o].name)} 已結束回合</b>，時間到還沒按「回合結束」，這回合沒答的牌就作廢` : P.attackUsed ? "已出攻擊牌，可繼續出防禦／技能牌，或按「回合結束」" : "雙方同時作答：每回合可出 <b>1 張攻擊牌</b>，防禦／技能牌不限，回合結束時一起結算";
       $(".blog").innerHTML = view.log.slice(-7).reverse().map((l) => `<li class="${l.cls || ""}">${esc(l.text)}</li>`).join("");
+      root.querySelector(".timer")?.classList.toggle("last-call", lastCall);
     }
     function tickTimer() {
       if (!view || destroyed || !FX) return;
@@ -1679,13 +1707,13 @@
         lastTick = Date.now();
         conn.send({ t: "tick" });
       }
-      if (myTurn() && $(".hand").classList.contains("waiting") && !animating) render();
+      if (!animating && myTurn() === $(".hand").classList.contains("waiting")) render();
     }
     function onCard(id, el) {
       if (!myTurn() || qOpen || animating) return;
       const c = view.P[me2()].hand.find((x) => x.id === id);
       if (!c) return;
-      if (c.type === "atk" && view.attackUsed) {
+      if (c.type === "atk" && view.P[me2()].attackUsed) {
         el.classList.remove("nope");
         void el.offsetWidth;
         el.classList.add("nope");
@@ -1747,7 +1775,7 @@
         showResult($(".qlayer"), {
           win,
           title: view.winner < 0 ? "DRAW" : win ? "VICTORY" : "DEFEAT",
-          sub: (view.winner < 0 ? "對戰中止" : win ? "你贏了！" : "再接再厲！") + (reason ? `（${reason}）` : ""),
+          sub: (view.winner < 0 ? view.endReason === "draw" ? "雙方同時倒下，平手！" : "對戰中止" : win ? "你贏了！" : "再接再厲！") + (reason ? `（${reason}）` : ""),
           stats: [[view.turnNo, "回合"], [P[m].answered, "作答"], [P[m].correct, "答對"], [P[m].answered ? Math.round(P[m].correct / P[m].answered * 100) + "%" : "—", "正確率"]],
           history: review,
           players: P,
@@ -1939,6 +1967,8 @@
         return staff ? viewAnalyticsPage() : go("#/");
       case "super":
         return user.role === "super" ? viewSuper() : go("#/");
+      case "usage":
+        return user.role === "super" ? viewUsage() : go("#/");
       default:
         if (user.role === "student") return viewStudentHome();
         if (user.role === "teacher") return go("#/teacher/rooms");
@@ -1956,7 +1986,7 @@
       student: [["#/home", "🏠 大廳"]],
       teacher: [["#/teacher/rooms", "🏟 教室"], ["#/teacher/banks", "📚 題庫"], ["#/analytics", "📊 學習分析"]],
       admin: [["#/admin/grades", "📥 成績匯入"], ["#/admin/accounts", "👥 帳號管理"], ["#/admin/settings", "⚙ 數值設定"], ["#/teacher/rooms", "🏟 教室"], ["#/teacher/banks", "📚 題庫"], ["#/analytics", "📊 學習分析"], ["#/admin/data", "💾 資料備份"]],
-      super: [["#/super", "🏫 學校管理"]]
+      super: [["#/super", "🏫 學校管理"], ["#/usage", "📈 用量"]]
     }[user.role] || [];
     const here = { "#/admin": "#/admin/grades", "#/teacher": "#/teacher/rooms" }[location.hash.replace(/\/$/, "")] || location.hash;
     topbar.innerHTML = `
@@ -2392,10 +2422,12 @@
     <h3>規則速覽</h3>
     <ul>
       <li>點卡牌 → 回答四選一題目，答對才發動。</li>
-      <li>每回合只能出 <b>1 張攻擊牌</b>，防禦、技能牌不限。</li>
+      <li><b>雙方同時作答</b>：每回合只能出 <b>1 張攻擊牌</b>，防禦、技能牌不限。</li>
       <li>卡牌星級越高，題目越難、效果越強。</li>
       <li>你的血量、攻擊、防禦等級來自段考成績（Lv.1～Lv.10）。</li>
-      <li>按「回合結束」後換對手，每回合 <b>${s.turnSeconds || 60} 秒</b>，超時視同放棄攻擊。</li>
+      <li>每回合 <b>${s.turnSeconds || 120} 秒</b>。一方先按「回合結束」，另一方最多只剩 <b>${s.lastCallSeconds || 60} 秒</b>；時間到還沒按，沒答的牌就作廢。</li>
+      <li>作答時只看得到自己答對或答錯：答過的牌移到最前面，答對發亮、答錯變灰。</li>
+      <li>雙方都結束（或時間到）才一起結算：先套用這回合答對的防禦，再同時計算攻擊。雙方同時倒下時，剩餘血量比例高的贏。</li>
       <li>技能牌在下一回合生效。</li>
       <li>每回合結束會公布本回合的答案 ${s.revealSeconds ?? 5} 秒；對戰結束後可以回顧整場題目。</li>
     </ul>
@@ -3599,6 +3631,8 @@
     <div class="formula"><b>技能影響後最少</b><input type="number" name="handMin" min="1" max="12" value="${s.handMin}"> 張，<b>最多</b><input type="number" name="handMax" min="1" max="15" value="${s.handMax}"> 張</div>
     <div class="formula"><b>回合結束看答案</b><input type="number" name="revealSeconds" min="0" max="30" value="${s.revealSeconds}"> 秒</div>
     <div class="formula"><b>每回合時間</b><input type="number" name="turnSeconds" min="10" max="300" value="${s.turnSeconds}"> 秒</div>
+    <div class="formula"><b>對手先結束後，最多再</b><input type="number" name="lastCallSeconds" min="10" max="300" value="${s.lastCallSeconds ?? 60}"> 秒</div>
+    <div class="formula sub">雙方同時作答：一方先按「回合結束」，另一方剩下的時間縮成這個秒數（本來剩的比較少就不變）。</div>
     <p class="note">修改後，新開始的對戰才會套用。</p>
     <div class="row"><button class="btn primary">儲存</button><button type="button" class="btn ghost" id="sreset">恢復預設</button></div>
   </form>`;
@@ -3614,6 +3648,7 @@
         handMin: n("handMin"),
         handMax: n("handMax"),
         turnSeconds: n("turnSeconds"),
+        lastCallSeconds: n("lastCallSeconds"),
         revealSeconds: n("revealSeconds"),
         atkSubjects: pickedSubjects(f, "atkSubjects"),
         defSubjects: pickedSubjects(f, "defSubjects"),
@@ -3655,6 +3690,7 @@
       if (!alive()) return;
       app.innerHTML = `
     <section class="page">
+      <div id="usage-alert"></div>
       <div class="room-grid">
         <form class="panel" id="newschool">
           <h2>🏫 新增學校</h2>
@@ -3692,6 +3728,7 @@
           if (r.registrar) showCodes(`「${o.name}」已建立，註冊組帳號如下`, [r.registrar], o.code.toLowerCase(), o.name);
         });
       };
+      usageAlert(app.querySelector("#usage-alert"));
       const allRegs = schools.flatMap((s) => s.registrars);
       bindAccountActions(app.querySelector(".school-list"), () => allRegs, viewSuper);
       app.querySelector(".school-list").addEventListener("click", async (e) => {
@@ -3737,6 +3774,92 @@
           };
         }
       });
+    });
+  }
+  var fmtNum = (n) => n == null ? "—" : Math.round(n).toLocaleString("zh-TW");
+  var fmtBytes = (n) => n == null ? "—" : n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : (n / 1e3).toFixed(0) + " KB";
+  var fmtUsed = (it, v) => v == null ? "—" : it.unit === "bytes" ? fmtBytes(v) : fmtNum(v) + " " + it.unit;
+  var LEVEL = { ok: ["ok", "正常"], warn: ["warn", "注意"], bad: ["bad", "快到上限"], unknown: ["", "沒有資料"] };
+  var COL_NAME = { battles: "對戰紀錄", logs: "登入／進教室紀錄", sessions: "登入憑證", images: "題目的圖", bankSecrets: "題庫題目", banks: "題庫摘要", librarySecrets: "分享題庫題目", library: "分享題庫摘要", accounts: "帳號", grades: "成績", studentStats: "學生累計成績", mastery: "熟練度", rooms: "教室", schools: "學校", logins: "登入名稱", emails: "Gmail 綁定", settings: "設定" };
+  function usageWarnings(u) {
+    const out = u.items.filter((x) => x.level === "warn" || x.level === "bad").map((x) => ({ level: x.level, text: `${x.label}已用 ${x.pct}%${x.soft ? "（超過內含量會開始計費）" : ""}` }));
+    const d = u.forecast?.daysLeft;
+    if (d != null && d < 60) out.push({ level: d < 14 ? "bad" : "warn", text: `照最近的成長速度，資料庫大約 ${d} 天後會滿` });
+    const at = u.snapshot?.at;
+    if (!at || Date.now() - at > 2 * 864e5) out.push({ level: "warn", text: at ? "每天的自動清理已經超過兩天沒有執行" : "還沒有執行過自動清理（部署後第一個凌晨會自動執行，也可以到「用量」頁按「立即清理」）" });
+    return out;
+  }
+  async function usageAlert(box) {
+    try {
+      const u = await opsUsage();
+      const w = usageWarnings(u);
+      if (!w.length || !box.isConnected) return;
+      const bad = w.some((x) => x.level === "bad");
+      box.innerHTML = `<div class="usage-banner ${bad ? "bad" : "warn"}"><b>${bad ? "⚠ 用量快到上限" : "⚠ 用量提醒"}</b><ul>${w.map((x) => `<li>${esc2(x.text)}</li>`).join("")}</ul><a class="btn ghost sm" href="#/usage">查看用量</a></div>`;
+    } catch {
+    }
+  }
+  function viewUsage() {
+    app.innerHTML = loadingHTML("向 Cloudflare 查詢用量…");
+    page(async (alive) => {
+      const u = await opsUsage();
+      if (!alive()) return;
+      const snap = u.snapshot, cf = u.cf, w = usageWarnings(u);
+      const daily = u.period === "day";
+      const bar = (x) => x.pct == null ? '<div class="ubar"><i style="width:0"></i></div>' : `<div class="ubar ${x.level}"><i style="width:${Math.min(100, x.pct)}%"></i></div>`;
+      const cols = snap ? Object.entries(snap.cols || {}).sort((a, b) => b[1].bytes - a[1].bytes) : [];
+      const lc = snap?.lastCleanup;
+      const f = u.forecast || {};
+      app.innerHTML = `
+    <section class="page">
+      ${w.length ? `<div class="usage-banner ${w.some((x) => x.level === "bad") ? "bad" : "warn"}"><b>需要注意</b><ul>${w.map((x) => `<li>${esc2(x.text)}</li>`).join("")}</ul></div>` : '<div class="usage-banner ok"><b>✓ 目前各項用量都正常</b></div>'}
+      <div class="panel">
+        <div class="sec-head"><h2>📈 Cloudflare 用量（${esc2(u.plans[u.cfg.plan])}，${daily ? "今天" : "這個月"}）</h2><button class="btn ghost sm" id="u-reload">重新整理</button></div>
+        <p class="note">${daily ? "免費方案的每日額度在台灣時間每天早上 8 點重置。用完之後，當天剩下的時間網站會連不上資料庫。" : "付費方案沒有每日上限；超過每月內含量的部分，Cloudflare 會向綁定的付款方式按用量收費。"}70% 以上顯示「注意」，90% 以上顯示「快到上限」。</p>
+        <div class="tbl-wrap"><table class="tbl"><thead><tr><th>項目</th><th>已使用</th><th>${daily ? "每日上限" : "上限／每月內含量"}</th><th style="min-width:140px">比例</th><th>狀態</th></tr></thead><tbody>
+        ${u.items.map((x) => `<tr><td>${esc2(x.label)}${x.note ? `<div class="note">${esc2(x.note)}</div>` : ""}</td><td>${fmtUsed(x, x.used)}</td><td>${fmtUsed(x, x.limit)}${x.soft ? '<div class="note">內含量</div>' : ""}</td><td>${bar(x)}${x.pct == null ? "" : `<small>${x.pct}%</small>`}</td><td><span class="tag ${LEVEL[x.level][0]}">${LEVEL[x.level][1]}</span></td></tr>`).join("")}
+        </tbody></table></div>
+        ${!cf.configured ? `<p class="note">目前只看得到資料庫大小。要看每天的讀寫量和請求數，請在 Cloudflare 網頁（Workers & Pages › xueba › 設定 › 變數和機密）加上變數 <code>CF_ACCOUNT_ID</code>（帳戶 ID）和秘密 <code>CF_API_TOKEN</code>（API 權杖，權限只要「帳戶分析：讀取」）。步驟見架設說明。</p>` : ""}
+        ${cf.configured && Object.keys(cf.errors || {}).length ? `<p class="note">有些項目查不到：${Object.values(cf.errors).map(esc2).join("；")}。請確認 API 權杖有「帳戶分析：讀取」權限、帳戶 ID 正確。</p>` : ""}
+        ${f.perDay != null ? `<p class="note">最近資料庫每天大約${f.perDay >= 0 ? "增加" : "減少"} ${fmtBytes(Math.abs(f.perDay))}${f.daysLeft != null ? `，照這個速度大約 <b>${f.daysLeft} 天</b>後會到上限` : ""}。</p>` : ""}
+      </div>
+      <div class="room-grid">
+        <form class="panel" id="ops">
+          <h2>⚙ 方案與自動清理</h2>
+          <label>目前的 Cloudflare 方案（用來判斷上限）<select name="plan">${Object.entries(u.plans).map(([k, v]) => `<option value="${k}" ${k === u.cfg.plan ? "selected" : ""}>${esc2(v)}</option>`).join("")}</select></label>
+          <label>對戰紀錄保存天數（30～730）<input name="battleDays" type="number" min="30" max="730" value="${u.cfg.battleDays}"></label>
+          <label>登入、進教室紀錄保存天數（30～730）<input name="logDays" type="number" min="30" max="730" value="${u.cfg.logDays}"></label>
+          <button class="btn primary">儲存</button>
+          <p class="note">每天台灣時間凌晨 3:17 自動清掉超過保存天數的紀錄，還有過期的登入憑證。學生的累計成績和題目熟練度另外存，不會被清掉；學習分析只看得到保存天數以內的對戰明細。<br>為了不一次用掉太多寫入額度，每天每種紀錄最多清 1,000 筆，舊資料很多時會分幾天清完。清掉後空出來的空間會先拿來放新資料，資料庫大小不一定馬上變小，但不會再一直長大。</p>
+        </form>
+        <div class="panel">
+          <div class="sec-head"><h2>🧹 資料庫內容</h2><button class="btn ghost sm" id="u-clean">立即清理並重新計算</button></div>
+          <p class="note">${snap ? `上次計算：${fmtTime(snap.at)}　資料庫大小：<b>${fmtBytes(snap.dbBytes)}</b>` : "還沒有計算過。部署後第一個凌晨會自動執行，也可以按右上角的按鈕。"}</p>
+          ${lc ? `<p class="note">上次清理：${fmtTime(lc.at)}，清掉對戰紀錄 ${fmtNum(lc.battles)} 筆、登入／進教室紀錄 ${fmtNum(lc.logs)} 筆、過期登入 ${fmtNum(lc.sessions)} 筆${lc.more ? "（還有舊資料，明天會繼續清）" : ""}。</p>` : ""}
+          ${cols.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>資料</th><th>筆數</th><th>大小</th></tr></thead><tbody>${cols.map(([k, v]) => `<tr><td>${esc2(COL_NAME[k] || k)}</td><td>${fmtNum(v.n)}</td><td>${fmtBytes(v.bytes)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+        </div>
+      </div>
+    </section>`;
+      app.querySelector("#u-reload").onclick = () => viewUsage();
+      const of = app.querySelector("#ops");
+      of.onsubmit = (e) => {
+        e.preventDefault();
+        const fd = new FormData(of);
+        busy(of.querySelector("button"), async () => {
+          await saveOps({ plan: fd.get("plan"), battleDays: Number(fd.get("battleDays")), logDays: Number(fd.get("logDays")) });
+          toast("已儲存", "good");
+          viewUsage();
+        });
+      };
+      app.querySelector("#u-clean").onclick = async (e) => {
+        if (!await ask(`現在清掉超過保存天數的紀錄（對戰 ${u.cfg.battleDays} 天、登入 ${u.cfg.logDays} 天）並重新計算資料庫大小？清掉的紀錄無法復原。`, { ok: "清理" })) return;
+        busy(e.target, async () => {
+          const r = await runCleanup();
+          const c = r.snapshot.lastCleanup;
+          toast(`已清掉對戰紀錄 ${c.battles} 筆、登入紀錄 ${c.logs} 筆、過期登入 ${c.sessions} 筆`, "good");
+          viewUsage();
+        });
+      };
     });
   }
   function viewAnalyticsPage() {

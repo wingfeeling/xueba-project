@@ -193,6 +193,11 @@ export const addSchool = o => api('POST', 'schools', o);
 export const updateSchool = (code, patch) => api('PUT', 'schools/' + enc(code), patch);
 export async function addRegistrar(code, o) { return (await api('POST', `schools/${enc(code)}/registrars`, o)).account; }
 
+// ── 用量提醒與清理（超級管理員）──
+export const opsUsage = () => api('GET', 'ops/usage');
+export const saveOps = o => api('PUT', 'ops/settings', o);
+export const runCleanup = () => api('POST', 'ops/cleanup');
+
 // ── 對戰電腦（在伺服器上開房）──
 export async function startAiBattle(room) { return (await api('POST', 'battle/ai', { roomCode: room.code })).battleId; }
 

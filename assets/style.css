@@ -589,3 +589,38 @@ img.fig[data-zoom] { cursor: zoom-in; }
 .turn-input input { width: 90px; margin: 0; padding: .35em .5em; }
 .room-edit .bank-pick { max-height: 220px; }
 .room-list .list-note:not(:first-child) { margin-top: .9em; }
+
+/* 用量提醒（超級管理員） */
+.usage-banner { display: flex; flex-wrap: wrap; align-items: center; gap: .4em 1em; padding: .9em 1.2em; border-radius: 14px; margin-bottom: 1em; border: 1px solid var(--line); background: var(--panel); }
+.usage-banner ul { margin: 0; padding-left: 1.2em; flex: 1 1 260px; font-size: .9rem; line-height: 1.7; }
+.usage-banner.ok { background: #e2f7ee; border-color: #b7ead3; color: #087a4b; }
+.usage-banner.warn { background: var(--gold-soft); border-color: #f5d68c; color: #7a5200; }
+.usage-banner.bad { background: #fde8ea; border-color: #f6b9bf; color: #b4202f; }
+.tag.warn { background: var(--gold-soft); color: #8a5d00; }
+.ubar { height: 8px; border-radius: 99px; background: #eef0f7; overflow: hidden; margin-bottom: .2em; }
+.ubar i { display: block; height: 100%; background: var(--ok); border-radius: 99px; }
+.ubar.warn i { background: var(--gold); } .ubar.bad i { background: var(--ng); }
+
+/* ── 同時作答：這回合答過的牌移到手牌最前面（答對發亮、答錯灰階）── */
+.hand .card.played { cursor: default; }
+/* 不能出的牌（已出過攻擊、已結束回合）保留顏色、變淡，和「答錯」的灰階分開 */
+.hand .card.disabled:not(.played) { filter: saturate(.6) opacity(.55); }
+.hand .card.played:hover { transform: none; }
+.card .c-mark { position: absolute; z-index: 3; left: 50%; top: 42%; transform: translate(-50%, -50%); width: calc(var(--u) * 44); height: calc(var(--u) * 44); border-radius: 50%; display: grid; place-items: center; font-size: calc(var(--u) * 24); font-weight: 900; color: #fff; box-shadow: 0 2px 8px #0005; }
+.card.played.ok { box-shadow: 0 0 0 calc(var(--u) * 3) #fff6c2, 0 0 calc(var(--u) * 18) calc(var(--u) * 4) rgba(255, 215, 80, .95), 0 0 calc(var(--u) * 36) rgba(255, 190, 40, .6); animation: playedGlow 1.6s ease-in-out infinite; }
+.card.played.ok .c-mark { background: #1fbf75; }
+.card.played.ng { filter: grayscale(1) brightness(.85); opacity: .78; box-shadow: 0 calc(var(--u) * 3) calc(var(--u) * 8) rgba(30, 30, 80, .2); }
+.card.played.ng .c-mark { background: #8a8f99; }
+.card.played.fresh { animation: playedIn .45s cubic-bezier(.2, 1.4, .4, 1), playedGlow 1.6s ease-in-out .45s infinite; }
+.card.played.ng.fresh { animation: playedIn .45s cubic-bezier(.2, 1.4, .4, 1); }
+@keyframes playedIn { from { transform: translateY(26px) scale(.6) rotate(-6deg); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes playedGlow { 50% { box-shadow: 0 0 0 calc(var(--u) * 3) #fffbe0, 0 0 calc(var(--u) * 26) calc(var(--u) * 7) rgba(255, 225, 100, 1), 0 0 calc(var(--u) * 48) rgba(255, 190, 40, .75); } }
+.eff.done { background: #e3f7ec; color: #137a4a; }
+.timer.last-call { animation: lastCall 1s ease-in-out infinite; }
+@keyframes lastCall { 50% { transform: translate(-50%, -50%) scale(1.08); filter: drop-shadow(0 0 10px rgba(255, 70, 90, .7)); } }
+.rvl-groups.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+.rvl-group h4 { margin: .2em 0 .5em; font-size: 1rem; }
+.rvl-group .empty { opacity: .7; }
+@media (max-width: 700px) { .rvl-groups.two { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .card.played.ok, .card.played.fresh, .timer.last-call { animation: none !important; } }
+.reveal:has(.rvl-groups.two) { width: min(1040px, 100%); }

@@ -204,13 +204,36 @@ ok(P[0].name === '冠軍宇宙' && P[1].name === '電腦對手', '對戰畫面�
 ok(P[0].hp === undefined && P[0].atk === undefined && P[0].def === undefined && P[0].hpPct === 100 && P[0].atkLv === 10, '對戰畫面沒有血量、攻擊、防禦數字，只有等級與百分比');
 ok(P[0].hand.length >= 3 && P[0].hand.every(c => c.q && c.q.answer === undefined), '手牌沒有答案');
 ok(P.every(p => p.className === undefined && p.studentNo === undefined), '對戰畫面沒有班級、學號');
+
+// 對戰電腦也是同時作答：學生出牌時電腦也在出牌；學生先結束，等電腦出完就一起結算
+{
+  r = await call('POST', 'battle/ai', { roomCode: code }, S1);
+  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws/battle/${r.battleId}?token=${encodeURIComponent(S1)}`, { headers: { origin: BASE } });
+  const inbox = []; let view = null;
+  ws.on('message', m => { const x = JSON.parse(m); if (x.view) view = x.view; inbox.push(x); });
+  const wait = (pred, ms = 60000) => new Promise((res, rej) => { const t0 = Date.now(); const iv = setInterval(() => { const i = inbox.findIndex(pred); if (i >= 0) { clearInterval(iv); res(inbox.splice(i, 1)[0]); } else if (Date.now() - t0 > ms) { clearInterval(iv); rej(new Error('等待逾時')); } }, 50); });
+  await new Promise(res => ws.on('open', res));
+  await wait(m => m.t === 'state');
+  const c = view.P[0].hand.find(x => x.type === 'atk');
+  ws.send(JSON.stringify({ t: 'open', card: c.id })); await wait(m => m.t === 'opened');
+  ws.send(JSON.stringify({ t: 'answer', card: c.id, k: 0 }));
+  const mine = await wait(m => m.t === 'update' && m.events.some(e => e.e === 'card'));
+  ok(mine.view.P[0].played.length === 1 && mine.view.turnNo === 1, '對戰電腦：學生作答後，牌移到「這回合已出」，還在第 1 回合');
+  const aiPlayed = await wait(m => m.t === 'update' && m.events.some(e => e.e === 'oppPlayed'), 40000);
+  ok(aiPlayed.view.turnNo === 1 && !aiPlayed.events.some(e => e.e === 'card') && aiPlayed.view.P[1].playedCount >= 1, '電腦在同一回合也出牌，學生只看得到張數');
+  ws.send(JSON.stringify({ t: 'end' }));
+  const re = await wait(m => m.t === 'update' && m.events.some(e => e.e === 'roundEnd'), 90000);
+  const ev = re.events.find(e => e.e === 'roundEnd');
+  ok(ev.reveal.some(h => h.pi === 0) && ev.reveal.some(h => h.pi === 1) && re.view.turnNo === 2, '學生先結束，電腦出完就一起結算，公布雙方的題目，進入第 2 回合');
+  ws.close();
+}
 r = await call('POST', 'battle/ai', { roomCode: code2 }, S1);
 const st2 = await new Promise((res, rej) => {
   const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws/battle/${r.battleId}?token=${encodeURIComponent(S1)}`, { headers: { origin: BASE } });
   ws.on('message', m => { const x = JSON.parse(m); if (x.t === 'state') { ws.close(); res(x); } });
   ws.on('error', rej); setTimeout(() => rej(new Error('timeout')), 8000);
 });
-ok(st2.view.turnSeconds === 60, '沒有自訂答題時間的教室用學校的設定（60 秒）');
+ok(st2.view.turnSeconds === 120 && st2.view.lastCallSeconds === 60, '沒有自訂答題時間的教室用學校的設定（預設 120 秒；對手先結束後剩 60 秒）');
 ok(st2.view.P[0].atkLv === 10 && st2.view.P[0].defLv === 9 && st2.view.P[0].hpLv === 9 && st2.room.formula === undefined, '自訂科目的教室：攻擊只看國文（95 → Lv.10），學生拿不到公式');
 
 console.log('── 看圖題（題目、選項的圖）');
@@ -388,6 +411,19 @@ r = await call('GET', 'analytics?days=30', null, T);
 ok(r.students?.some(x => x.studentNo === '11201') && r.stats && Array.isArray(r.battles), '學習分析沒選班級、教室：列出全校學生');
 r = await call('GET', 'analytics?days=30', null, X2);
 ok(Array.isArray(r.students) && !r.students.some(x => x.studentNo === '11201'), '學習分析全校只含自己學校');
+
+console.log('── 用量提醒與清理（超級管理員）');
+r = await call('GET', 'ops/usage', null, REG);
+ok(r.status === 403, '註冊組不能看用量');
+r = await call('GET', 'ops/usage', null, SUPER);
+ok(r.cfg?.plan === 'free' && r.cf?.configured === false && r.items?.length === 6, '超級管理員看得到用量（沒設定 Cloudflare 權杖時只有資料庫大小）');
+r = await call('PUT', 'ops/settings', { plan: 'paid', battleDays: 120 }, SUPER);
+ok(r.cfg?.plan === 'paid' && r.cfg.battleDays === 120 && r.cfg.logDays === 180, '改方案與保存天數');
+r = await call('POST', 'ops/cleanup', {}, SUPER);
+ok(r.snapshot?.cols?.accounts?.n >= 1 && r.snapshot.lastCleanup.battles === 0 && r.snapshot.lastCleanup.logs === 0 && r.snapshot.dbBytes > 0, '立即清理：近期的紀錄不會被清掉，算出各資料筆數與資料庫大小');
+r = await call('GET', 'ops/usage', null, SUPER);
+ok(r.period === 'month' && r.snapshot?.at > 0, '付費方案改看每月用量');
+await call('PUT', 'ops/settings', { plan: 'free' }, SUPER);
 
 console.log('── 密碼錯太多次');
 for (let i = 0; i < 8; i++) await login('abc', '11202', 'bad' + i);

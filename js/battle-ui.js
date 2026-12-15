@@ -52,12 +52,16 @@ if (typeof document !== 'undefined') {
   }, true);
 }
 
-export function cardHTML(c, { idx = '', disabled = false, big = false } = {}) {
+/** played：'ok' 答對（發亮）、'ng' 答錯（灰階），這回合已經答過、移到手牌最前面的牌；fresh：剛答完，播一下動畫 */
+export function cardHTML(c, { idx = '', disabled = false, big = false, played = '', fresh = false } = {}) {
   const stars = '★'.repeat(c.star) + '<i>' + '★'.repeat(5 - c.star) + '</i>';
   const foot = c.type === 'atk' ? `⚔ 攻擊 ${c.star}★`
     : c.type === 'def' ? `🛡 防禦 ${c.star}★`
       : `${SKILLS[c.skill].icon} ${SKILLS[c.skill].name}`;
-  return `<button class="card t-${c.type} s${c.star}${disabled ? ' disabled' : ''}${big ? ' big' : ''}" data-idx="${idx}" type="button" title="${esc(c.type === 'skl' ? SKILLS[c.skill].desc(c.star) : TYPE[c.type].name + '卡')}">
+  const pl = played ? ` played ${played === 'ok' ? 'ok' : 'ng'}${fresh ? ' fresh' : ''}` : '';
+  const tip = played ? (played === 'ok' ? '答對了：回合結束時發動' : '答錯了：這張牌不會發動') : c.type === 'skl' ? SKILLS[c.skill].desc(c.star) : TYPE[c.type].name + '卡';
+  return `<button class="card t-${c.type} s${c.star}${disabled ? ' disabled' : ''}${big ? ' big' : ''}${pl}" data-idx="${idx}" type="button" title="${esc(tip)}"${played ? ' tabindex="-1"' : ''}>
+    ${played ? `<span class="c-mark">${played === 'ok' ? '✔' : '✘'}</span>` : ''}
     <span class="c-type">${TYPE[c.type].ch}</span>
     <span class="c-star">${stars}</span>
     <span class="c-glyph">${c.type === 'atk' ? '⚔' : c.type === 'def' ? '🛡' : SKILLS[c.skill].icon}</span>
@@ -94,7 +98,7 @@ export function panelHTML(p, { active, top, handCount, tag = '', status = '' }) 
     <div class="p-row ${active ? 'active' : ''}">
       ${avatarHTML(p.name, p.defStar ? 'shielded' : '', p.photo)}
       <div class="p-info">
-        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${tag}</small>${active ? '<span class="your-turn">行動中</span>' : ''}${status}</div>
+        <div class="p-name"><span class="nm">${esc(p.name)}</span> <small>${tag}</small>${status}</div>
         <div class="hpbar ${pct < 25 ? 'low' : ''}" title="血量"><div class="hp-fill" style="width:${pct}%"></div></div>
         <div class="p-stats">${levelHTML('hp', p.hpLv)}${levelHTML('atk', p.atkLv)}${levelHTML('def', p.defLv)}<span class="st">🂠 手牌 ${handCount}</span></div>
         <div class="effs">${chips.join('')}</div>
@@ -178,18 +182,25 @@ export function reviewItemHTML(h, n, chooser = '你選') {
   </li>`;
 }
 
-/** 回合結束公布答案，secs 秒後自動關閉。isAlive() 回傳 false 時提早結束 */
-export function showReveal(layer, { turnNo, name, items, secs, chooser, isAlive = () => true }) {
+/**
+ * 回合結束公布答案，secs 秒後自動關閉。isAlive() 回傳 false 時提早結束
+ * groups：[{ name, items, chooser }]（雙方同時作答時，一人一欄）；舊的單人寫法 { name, items, chooser } 也可以
+ */
+export function showReveal(layer, { turnNo, name, items, secs, chooser, groups, isAlive = () => true }) {
+  groups = groups || [{ name, items, chooser }];
+  const nOk = list => list.filter(h => !h.timeout && h.chosen === h.q.answer).length;
   return new Promise(res => {
-    const ok = items.filter(h => !h.timeout && h.chosen === h.q.answer).length;
     layer.innerHTML = `
       <div class="reveal">
         <div class="rvl-top">
-          <div><div class="rvl-title">📖 第 ${turnNo} 回合・答案公布</div><div class="rvl-sub">${esc(name)} 本回合答對 <b>${ok}</b> / ${items.length} 題</div></div>
+          <div><div class="rvl-title">📖 第 ${turnNo} 回合・答案公布</div><div class="rvl-sub">${groups.map(g => `${esc(g.name)} 答對 <b>${nOk(g.items)}</b> / ${g.items.length} 題`).join('　')}</div></div>
           <div class="rvl-count"><b>${Math.ceil(secs)}</b><span>秒</span></div>
         </div>
         <div class="rvl-bar"><i style="animation-duration:${secs}s"></i></div>
-        <ol class="rv-list">${items.map((h, k) => reviewItemHTML(h, k + 1, chooser)).join('')}</ol>
+        <div class="rvl-groups${groups.length > 1 ? ' two' : ''}">${groups.map(g => `
+          <section class="rvl-group">${groups.length > 1 ? `<h4>${esc(g.name)}</h4>` : ''}
+            ${g.items.length ? `<ol class="rv-list">${g.items.map((h, k) => reviewItemHTML(h, k + 1, g.chooser)).join('')}</ol>` : '<p class="empty">這回合沒有作答</p>'}
+          </section>`).join('')}</div>
       </div>`;
     layer.classList.add('open');
     const t0 = Date.now(), cnt = layer.querySelector('.rvl-count b');

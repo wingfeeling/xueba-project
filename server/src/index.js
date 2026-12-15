@@ -5,11 +5,13 @@
 //   /api/...                           資料 API（老師、註冊組、學生都經過這裡讀寫資料庫）
 //   GET  /ws/lobby/:教室編號?token=…   教室大廳（線上名單、挑戰）
 //   GET  /ws/battle/:對戰ID?token=…    對戰房間
+//   每天排程（wrangler.toml 的 [triggers]）  清理舊對戰紀錄、記錄資料庫大小（usage.js）
 // ─────────────────────────────────────────────────────────────
 import { Store } from './db.js';
 import { currentUser } from './session.js';
 import { handleApi, playerOf } from './api.js';
 import { firebaseProjectId as fbProjectId } from './fbconfig.js';
+import { runMaintenance } from './usage.js';
 export { Lobby } from './lobby.js';
 export { BattleRoom } from './battle.js';
 
@@ -28,6 +30,11 @@ const json = (o, status = 200, origin) => new Response(JSON.stringify(o), {
 });
 
 export default {
+  // 每天自動執行一次：清理舊紀錄＋記錄資料庫大小
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runMaintenance(env).catch(e => console.error('maintenance failed', e)));
+  },
+
   async fetch(req, env) {
     const url = new URL(req.url);
     const parts = url.pathname.split('/').filter(Boolean);

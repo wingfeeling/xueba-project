@@ -10,17 +10,19 @@
 // 查詢常用的欄位都有索引（只建在該種類上），讀取時只掃描符合的列，省 D1 的「讀取列數」額度。
 // 資料表第一次執行時自動建立，不需要在主控台執行任何 SQL。
 // ─────────────────────────────────────────────────────────────
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'library', 'librarySecrets', 'images', 'rooms', 'battles', 'studentStats', 'mastery', 'logs'];
 const INDEXES = [
   ['accounts', 'schoolId'], ['accounts', 'classKey'],
   ['rooms', 'ownerId'], ['rooms', 'schoolId'], ['rooms', 'name'], ['banks', 'schoolId'], ['library', 'srcBankId'],
   ['grades', 'classKey'], ['studentStats', 'classKey'],
   ['battles', 'endedAt'], ['battles', 'roomCode'], ['logs', 'sk'],
+  ['logs', 'ts'], ['sessions', 'exp'],   // 每天自動清理舊紀錄、過期登入用
 ];
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (col, id)) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS battle_players (student_no TEXT NOT NULL, battle_id TEXT NOT NULL, PRIMARY KEY (student_no, battle_id)) WITHOUT ROWID',
+  'CREATE INDEX IF NOT EXISTS i_bp_battle ON battle_players (battle_id)',   // 刪除對戰紀錄時用
   ...INDEXES.map(([c, f]) => `CREATE INDEX IF NOT EXISTS i_${c}_${f} ON docs (json_extract(data, '$.${f}')) WHERE col = '${c}'`),
 ];
 
@@ -182,6 +184,49 @@ export class Store {
     }
     for (const m of mastery) stmts.push(this.setStmt(`mastery/${m.key}`, m.data));
     (await this.db.batch(stmts)).forEach(r => this.count(r));
+  }
+
+  /**
+   * 清理舊資料（每天自動執行，也可以由超級管理員手動執行）
+   *   battleBefore：結束時間早於這個時間的對戰紀錄；logBefore：登入、進教室紀錄；sessionBefore：過期的登入憑證
+   *   每一種最多刪 max 筆，避免一次用掉太多「寫入列數」額度；還有剩的話 more = true，隔天繼續
+   * 學生的累計成績（studentStats）、熟練度（mastery）不會被刪
+   */
+  async cleanup({ battleBefore, logBefore, sessionBefore, max = 1000 }) {
+    await this.ready();
+    const lim = Math.max(1, Math.min(5000, max | 0));
+    const pick = async (col, field, before) => {
+      // col 直接寫在 SQL 裡（不用參數），資料庫才會用到只建在該種類上的索引
+      const r = this.count(await this.db.prepare(`SELECT id FROM docs WHERE col = '${checkCol(col)}' AND json_extract(data, '$.${checkField(field)}') < ?1 LIMIT ?2`).bind(before, lim).all());
+      return r.results.map(x => x.id);
+    };
+    const drop = async (col, ids) => {
+      for (let i = 0; i < ids.length; i += 90) {
+        const part = ids.slice(i, i + 90), ph = part.map((_, k) => `?${k + 1}`).join(',');
+        const stmts = [this.db.prepare(`DELETE FROM docs WHERE col = '${col}' AND id IN (${ph})`).bind(...part)];
+        if (col === 'battles') stmts.push(this.db.prepare(`DELETE FROM battle_players WHERE battle_id IN (${ph})`).bind(...part));
+        (await this.db.batch(stmts)).forEach(r => this.count(r));
+      }
+      return ids.length;
+    };
+    const out = { battles: 0, logs: 0, sessions: 0, more: false };
+    for (const [key, col, field, before] of [['battles', 'battles', 'endedAt', battleBefore], ['logs', 'logs', 'ts', logBefore], ['sessions', 'sessions', 'exp', sessionBefore]]) {
+      if (!before) continue;
+      const ids = await pick(col, field, before);
+      out[key] = await drop(col, ids);
+      if (ids.length >= lim) out.more = true;
+    }
+    return out;
+  }
+
+  /** 各種資料的筆數與大小、整個資料庫的大小（會讀過整個資料表，所以只在每天的排程或手動按「重新計算」時執行） */
+  async sizes() {
+    await this.ready();
+    const r = this.count(await this.db.prepare('SELECT col, COUNT(*) AS n, SUM(LENGTH(data)) AS bytes FROM docs GROUP BY col').all());
+    const bp = this.count(await this.db.prepare('SELECT COUNT(*) AS n FROM battle_players').all());
+    const cols = Object.fromEntries(r.results.map(x => [x.col, { n: x.n, bytes: x.bytes || 0 }]));
+    const dbBytes = Number(bp.meta?.size_after ?? r.meta?.size_after) || null;   // D1 回報的資料庫檔案大小
+    return { cols, battlePlayers: bp.results[0]?.n || 0, dbBytes };
   }
 }
 

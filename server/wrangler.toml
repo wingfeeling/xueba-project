@@ -23,8 +23,15 @@ binding = "DB"
 database_name = "xueba-db"
 # database_id = "貼上資料庫 ID"
 
+# 每天台灣時間凌晨 3:17 自動清理舊對戰紀錄、記錄資料庫大小（UTC 19:17；免費方案可用）
+[triggers]
+crons = ["17 19 * * *"]
+
 # 正式環境只需要在 Cloudflare 網頁設定一個「秘密」：Workers & Pages › xueba › 設定 › 變數和機密
 #   SETUP_CODE（秘密）：安裝碼，至少 16 個字。用來建立超級管理員、產生各帳號的初始密碼。
+# 選用：超級管理員「用量」頁要看每天的讀寫量、請求數時才需要
+#   CF_ACCOUNT_ID（變數）：Cloudflare 帳戶 ID
+#   CF_API_TOKEN（秘密）：API 權杖，權限只要「帳戶分析：讀取」
 # Gmail 登入用的 Firebase 專案 ID 會直接從 site-config.js 讀取，不用另外設定。
 
 [[durable_objects.bindings]]

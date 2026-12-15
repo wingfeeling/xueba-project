@@ -53,7 +53,7 @@ export function createGame({ players, bank, settings, now, rng = Math.random }) 
   const qs = bank.questions;
   if (!qs || !qs.length) throw new GameError('no_questions', '題庫沒有題目');
   const g = {
-    v: 1, S, createdAt: now, turn: rng() < 0.5 ? 0 : 1, turnNo: 0, attackUsed: false,
+    v: 2, S, createdAt: now, turnNo: 0,   // v2：雙方同時作答，回合結束時一起結算
     deadline: 0, revealUntil: 0, over: false, winner: -1, endReason: '',
     seq: 0, cardSeq: 0, usedQ: [], history: [], log: [],
     starsAvail: [...new Set(qs.map(q => q.star))].sort(),
@@ -63,14 +63,14 @@ export function createGame({ players, bank, settings, now, rng = Math.random }) 
         uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className || '', ai: !!p.ai,
         hp: st.hp, maxHp: st.hp, atk: st.atk, def: st.def, ...lv,
         hand: [], handLimit: S.handSize, defStar: 0,
+        played: [], attackUsed: false, done: false,   // 這回合答過的牌（結算前只有自己看得到）、是否已按回合結束
         next: { handDelta: 0, heal: 0, atkBuff: 0 }, cur: { atkBuff: 0 },
         answered: 0, correct: 0, dmgDealt: 0,
         mw: p.ai ? {} : cleanMastery(p.mastery, qs),
       };
     }),
   };
-  g.P.forEach(p => refill(g, p, qs, rng));
-  startTurn(g, qs, now, rng, []);   // 第一回合沒有公布答案
+  startRound(g, qs, now, rng, []);   // 第一回合沒有公布答案
   g.revealUntil = now;
   g.deadline = now + S.turnSeconds * 1000;
   return g;
@@ -124,32 +124,34 @@ function refill(g, p, qs, rng) {
 
 function pushLog(g, text, cls = '') { g.log.push({ text, cls }); if (g.log.length > 30) g.log.shift(); }
 
-// 換到 g.turn 這位玩家的新回合（套用上回合技能、棄牌、補牌）
-function startTurn(g, qs, now, rng, events) {
-  g.turnNo++; g.attackUsed = false;
-  const p = g.P[g.turn];
-  const n = p.next; p.next = { handDelta: 0, heal: 0, atkBuff: 0 };
-  p.cur = { atkBuff: n.atkBuff };
-  p.handLimit = clamp(g.S.handSize + n.handDelta, g.S.handMin, g.S.handMax);
-  let discarded = 0;
-  while (p.hand.length > p.handLimit) { p.hand.splice(Math.floor(rng() * p.hand.length), 1); discarded++; }
-  refill(g, p, qs, rng);
-  if (n.heal) {
-    const before = p.hp; p.hp = Math.min(p.maxHp, p.hp + n.heal);
-    events.push({ e: 'heal', pi: g.turn, healed: p.hp > before });
-    pushLog(g, p.hp > before ? `💚 ${p.display} 回復了血量` : `💚 ${p.display} 治癒生效，但血量已滿`, 'good');
-  }
-  if (discarded) pushLog(g, `🌀 ${p.display} 受到干擾，棄掉 ${discarded} 張手牌`, 'bad');
-  if (n.handDelta > 0) pushLog(g, `🃏 ${p.display} 增援生效，手牌上限 ${p.handLimit}`, 'good');
-  if (n.atkBuff) pushLog(g, `🔥 ${p.display} 強化生效，這回合攻擊提升`, 'good');
-  events.push({ e: 'turnStart', pi: g.turn, turnNo: g.turnNo });
+// 新回合：雙方同時開始（套用上回合技能、棄牌、補牌）
+function startRound(g, qs, now, rng, events) {
+  g.turnNo++;
+  g.P.forEach((p, pi) => {
+    const n = p.next; p.next = { handDelta: 0, heal: 0, atkBuff: 0 };
+    p.cur = { atkBuff: n.atkBuff };
+    p.played = []; p.attackUsed = false; p.done = false; p.defStar = 0;
+    p.handLimit = clamp(g.S.handSize + n.handDelta, g.S.handMin, g.S.handMax);
+    let discarded = 0;
+    while (p.hand.length > p.handLimit) { p.hand.splice(Math.floor(rng() * p.hand.length), 1); discarded++; }
+    refill(g, p, qs, rng);
+    if (n.heal) {
+      const before = p.hp; p.hp = Math.min(p.maxHp, p.hp + n.heal);
+      events.push({ e: 'heal', pi, healed: p.hp > before });
+      pushLog(g, p.hp > before ? `💚 ${p.display} 回復了血量` : `💚 ${p.display} 治癒生效，但血量已滿`, 'good');
+    }
+    if (discarded) pushLog(g, `🌀 ${p.display} 受到干擾，棄掉 ${discarded} 張手牌`, 'bad');
+    if (n.handDelta > 0) pushLog(g, `🃏 ${p.display} 增援生效，手牌上限 ${p.handLimit}`, 'good');
+    if (n.atkBuff) pushLog(g, `🔥 ${p.display} 強化生效，這回合攻擊提升`, 'good');
+  });
+  events.push({ e: 'roundStart', turnNo: g.turnNo });
 }
 
 function assertActive(g, pi, now) {
   if (g.over) throw new GameError('over', '對戰已結束');
-  if (g.turn !== pi) throw new GameError('not_your_turn', '還沒輪到你');
   if (now < g.revealUntil - 300) throw new GameError('revealing', '公布答案中，請稍候');
   if (now > g.deadline + 2000) throw new GameError('time_up', '這回合時間到了');
+  if (g.P[pi].done) throw new GameError('done', '你已經結束這回合，等對手作答');
 }
 
 /** 學生點開卡牌：回傳不含答案的題目，交給房間伺服器記下開題時間 */
@@ -157,75 +159,105 @@ export function openCard(g, pi, cardId, now) {
   assertActive(g, pi, now);
   const c = g.P[pi].hand.find(x => x.id === cardId);
   if (!c) throw new GameError('no_card', '找不到這張卡牌');
-  if (c.type === 'atk' && g.attackUsed) throw new GameError('atk_used', '每回合只能使用一張攻擊牌');
+  if (c.type === 'atk' && g.P[pi].attackUsed) throw new GameError('atk_used', '每回合只能使用一張攻擊牌');
   return c;
 }
 
-/** 學生作答。回傳 events（給畫面播動畫）。 */
+/**
+ * 學生作答：只判對錯、記下來，效果等回合結束時雙方一起結算。
+ * 回傳 events；'card' 事件只送給作答的人（帶 to），對手只收到 'oppPlayed'（不知道是哪張、對錯）。
+ */
 export function answerCard(g, qmap, pi, cardId, chosen, openedAt, now) {
   assertActive(g, pi, now);
-  const p = g.P[pi], o = g.P[1 - pi];
+  const p = g.P[pi];
   const idx = p.hand.findIndex(x => x.id === cardId);
   if (idx < 0) throw new GameError('no_card', '找不到這張卡牌');
   const c = p.hand[idx];
-  if (c.type === 'atk' && g.attackUsed) throw new GameError('atk_used', '每回合只能使用一張攻擊牌');
+  if (c.type === 'atk' && p.attackUsed) throw new GameError('atk_used', '每回合只能使用一張攻擊牌');
   const q = qmap.get(c.qid);
   const k = Number.isInteger(chosen) && chosen >= 0 && chosen <= 3 ? chosen : -1;
   const ok = k === q.answer;
   p.hand.splice(idx, 1);
-  if (c.type === 'atk') g.attackUsed = true;
+  if (c.type === 'atk') p.attackUsed = true;
+  p.played.push({ ...c, ok, chosen: k });
   p.answered++; if (ok) p.correct++;
   learn(p, q.id, ok);
   const timeMs = openedAt ? Math.max(0, now - openedAt) : null;
   g.history.push({ pi, turnNo: g.turnNo, type: c.type, star: c.star, skill: c.skill || null, qid: q.id, chosen: k, correct: ok, timeout: false, timeMs, ts: now });
-
-  const ev = { e: 'card', pi, card: publicCard(c, qmap), ok, chosen: k, answer: q.answer, explain: q.explain || '' };
-  if (!ok) {
-    pushLog(g, `✘ ${p.display} 答錯，${{ atk: '攻擊', def: '防禦', skl: '技能' }[c.type]}牌失效`, 'bad');
-  } else if (c.type === 'atk') {
-    const atk = Math.round(p.atk * (1 + p.cur.atkBuff));
-    const raw = atk * c.star, block = o.def * o.defStar;
-    const dmg = Math.max(0, raw - block);
-    o.hp = Math.max(0, o.hp - dmg); p.dmgDealt += dmg;
-    // 畫面只拿到「打中的程度」，不拿到傷害數字
-    const hit = dmg <= 0 ? 'blocked' : dmg >= o.maxHp * 0.2 ? 'crit' : 'hit';
-    Object.assign(ev, { hit, shielded: block > 0 });
-    pushLog(g, `⚔ ${p.display} ${c.star}★ 攻擊！${hit === 'blocked' ? '被防禦完全擋下' : hit === 'crit' ? '造成重擊' : block > 0 ? '部分被防禦擋下' : '命中'}`, 'atk');
-    if (o.hp <= 0) finish(g, pi, 'ko', now);
-  } else if (c.type === 'def') {
-    p.defStar = Math.max(p.defStar, c.star);
-    pushLog(g, `🛡 ${p.display} 架起 ${c.star}★ 防禦`, 'def');
-  } else {
-    const s = c.star;
-    if (c.skill === 'draw') p.next.handDelta += s >= 4 ? 2 : 1;
-    if (c.skill === 'jam') o.next.handDelta -= s >= 4 ? 2 : 1;
-    if (c.skill === 'heal') p.next.heal += p.atk * s;
-    if (c.skill === 'power') p.next.atkBuff += s * 0.1;
-    const nm = { draw: '增援', jam: '干擾', heal: '治癒', power: '強化' }[c.skill];
-    pushLog(g, `✨ ${p.display} 發動【${nm}】，下回合生效`, 'skl');
-  }
-  return [ev];
+  return [
+    { e: 'card', pi, to: pi, card: publicCard(c, qmap), ok, chosen: k, answer: q.answer, explain: q.explain || '' },
+    { e: 'oppPlayed', pi, to: 1 - pi, n: p.played.length },
+  ];
 }
 
 /**
- * 結束目前回合。reason: 'end'（按回合結束）、'timeout'（時間到）
- * 回傳 events，其中 'reveal' 帶本回合所有題目的答案（公布 revealSeconds 秒）
+ * 按「回合結束」：自己不能再出牌。對手還沒結束 → 對手剩下的時間縮成 lastCallSeconds 秒（本來就比較少就不變）；
+ * 雙方都結束 → 馬上結算。
  */
-export function endTurn(g, qmap, pi, reason, now, rng = Math.random) {
+export function endTurn(g, qmap, pi, now, rng = Math.random) {
   if (g.over) throw new GameError('over', '對戰已結束');
-  if (g.turn !== pi) throw new GameError('not_your_turn', '還沒輪到你');
-  const cur = g.P[pi], opp = g.P[1 - pi];
-  const events = [];
-  if (reason === 'timeout') pushLog(g, `⏰ 時間到！${cur.display}${g.attackUsed ? '' : ' 放棄攻擊'}`, 'warn');
-  else if (!g.attackUsed) pushLog(g, `${cur.display} 本回合沒有出攻擊牌`, 'dim');
+  if (now < g.revealUntil - 300) throw new GameError('revealing', '公布答案中，請稍候');
+  const p = g.P[pi], o = g.P[1 - pi];
+  if (p.done) throw new GameError('done', '你已經結束這回合');
+  p.done = true;
+  if (o.done) return resolveRound(g, qmap, 'end', now, rng);
+  const last = Math.max(5, Number(g.S.lastCallSeconds) || 60);
+  g.deadline = Math.min(g.deadline, now + last * 1000);
+  return [{ e: 'done', pi, deadline: g.deadline }];
+}
+
+/** 結算這回合：先套用雙方這回合答對的防禦，再同時計算攻擊；技能在下一回合生效 */
+function resolveRound(g, qmap, reason, now, rng = Math.random) {
+  const events = [], clash = [];
+  if (reason === 'timeout') g.P.forEach(p => { if (!p.done) pushLog(g, `⏰ 時間到！${p.display}${p.attackUsed ? '' : ' 放棄攻擊'}`, 'warn'); });
+  g.P.forEach(p => {
+    const good = p.played.filter(c => c.ok);
+    p.defStar = Math.max(0, ...good.filter(c => c.type === 'def').map(c => c.star));
+  });
+  const left = g.P.map(p => p.hp);
+  g.P.forEach((p, pi) => {
+    const o = g.P[1 - pi], good = p.played.filter(c => c.ok);
+    const a = good.find(c => c.type === 'atk');
+    const r = { pi, def: p.defStar, atk: null, skills: good.filter(c => c.type === 'skl').map(c => ({ skill: c.skill, star: c.star })) };
+    if (a) {
+      const raw = Math.round(p.atk * (1 + p.cur.atkBuff)) * a.star, block = o.def * o.defStar;
+      const dmg = Math.max(0, raw - block);
+      left[1 - pi] -= dmg; p.dmgDealt += dmg;
+      // 畫面只拿到「打中的程度」，不拿到傷害數字
+      const hit = dmg <= 0 ? 'blocked' : dmg >= o.maxHp * 0.2 ? 'crit' : 'hit';
+      r.atk = { star: a.star, hit, shielded: block > 0 };
+      pushLog(g, `⚔ ${p.display} ${a.star}★ 攻擊！${hit === 'blocked' ? '被防禦完全擋下' : hit === 'crit' ? '造成重擊' : block > 0 ? '部分被防禦擋下' : '命中'}`, 'atk');
+    } else if (!p.played.some(c => c.type === 'atk')) pushLog(g, `${p.display} 本回合沒有出攻擊牌`, 'dim');
+    else pushLog(g, `✘ ${p.display} 的攻擊答錯，沒有發動`, 'bad');
+    if (p.defStar) pushLog(g, `🛡 ${p.display} 架起 ${p.defStar}★ 防禦`, 'def');
+    for (const sk of r.skills) {
+      const s = sk.star;
+      if (sk.skill === 'draw') p.next.handDelta += s >= 4 ? 2 : 1;
+      if (sk.skill === 'jam') o.next.handDelta -= s >= 4 ? 2 : 1;
+      if (sk.skill === 'heal') p.next.heal += p.atk * s;
+      if (sk.skill === 'power') p.next.atkBuff += s * 0.1;
+      const nm = { draw: '增援', jam: '干擾', heal: '治癒', power: '強化' }[sk.skill];
+      pushLog(g, `✨ ${p.display} 發動【${nm}】，下回合生效`, 'skl');
+    }
+    clash.push(r);
+  });
+  g.P.forEach((p, i) => { p.hp = Math.max(0, left[i]); });
+  const ko = g.P.map(p => p.hp <= 0);
+  if (ko[0] && ko[1]) {
+    // 雙方同時倒下：剩下的血量比例（可以是負的）比較高的贏，一樣就平手
+    const r0 = left[0] / g.P[0].maxHp, r1 = left[1] / g.P[1].maxHp;
+    if (Math.abs(r0 - r1) < 1e-9) finish(g, -1, 'draw', now);
+    else finish(g, r0 > r1 ? 0 : 1, 'ko', now);
+  } else if (ko[0] || ko[1]) finish(g, ko[0] ? 1 : 0, 'ko', now);
   const items = g.history.filter(h => h.turnNo === g.turnNo).map(h => reviewItem(h, qmap));
   const secs = items.length ? g.S.revealSeconds : 0;
-  events.push({ e: 'turnEnd', pi, reason, turnNo: g.turnNo, reveal: items, revealSeconds: secs });
-  opp.defStar = 0;
-  cur.cur = { atkBuff: 0 };
-  g.turn = 1 - pi;
-  g.revealUntil = now + secs * 1000;
-  startTurn(g, [...qmap.values()], now, rng, events);
+  events.push({ e: 'roundEnd', reason, turnNo: g.turnNo, clash, reveal: items, revealSeconds: g.over ? 0 : secs });
+  if (g.over) return events;
+  // 結算動畫（防禦 → 攻擊 → 技能）的時間另外加上，公布答案的秒數才不會被動畫吃掉
+  const anim = 1000 + (clash.some(r => r.def) ? 1200 : 0) + (clash.some(r => r.atk) ? 1900 : 1000) + 1400 * clash.reduce((n, r) => n + r.skills.length, 0);
+  g.revealUntil = now + anim + secs * 1000;
+  g.P.forEach(p => { p.cur = { atkBuff: 0 }; });
+  startRound(g, [...qmap.values()], now, rng, events);
   g.deadline = g.revealUntil + g.S.turnSeconds * 1000;
   return events;
 }
@@ -237,15 +269,16 @@ export function recordTimeout(g, qmap, pi, cardId, openedAt, now) {
   if (idx < 0) return;
   const c = p.hand[idx];
   p.hand.splice(idx, 1);
+  p.played.push({ ...c, ok: false, chosen: -1 });
   p.answered++;
   learn(p, c.qid, false);
   g.history.push({ pi, turnNo: g.turnNo, type: c.type, star: c.star, skill: c.skill || null, qid: c.qid, chosen: -1, correct: false, timeout: true, timeMs: openedAt ? now - openedAt : null, ts: now });
 }
 
 /** 任何一方都可以要求檢查是否超時；伺服器用自己的時鐘判斷 */
-export function checkTimeout(g, qmap, now, rng) {
-  if (g.over || now < g.deadline) return null;
-  return endTurn(g, qmap, g.turn, 'timeout', now, rng);
+export function checkTimeout(g, qmap, now, rng = Math.random) {
+  if (g.over || now < g.deadline || now < g.revealUntil) return null;
+  return resolveRound(g, qmap, 'timeout', now, rng);
 }
 
 export function forfeit(g, pi, reason, now) {
@@ -277,9 +310,9 @@ const figOf = q => ({ ...(q.img ? { img: q.img } : {}), ...(Array.isArray(q.optI
 /** 某位玩家看到的畫面狀態（對手手牌只給張數；血量只給百分比、攻防只給等級） */
 export function viewFor(g, qmap, pi, now) {
   return {
-    me: pi, turn: g.turn, turnNo: g.turnNo, attackUsed: g.attackUsed,
+    me: pi, turnNo: g.turnNo, simultaneous: true,
     deadline: g.deadline, revealUntil: g.revealUntil, serverNow: now,
-    turnSeconds: g.S.turnSeconds, over: g.over, winner: g.winner, endReason: g.endReason,
+    turnSeconds: g.S.turnSeconds, lastCallSeconds: g.S.lastCallSeconds, over: g.over, winner: g.winner, endReason: g.endReason,
     log: g.log.slice(-8),
     P: g.P.map((p, i) => ({
       name: p.display, photo: p.photo || '', ai: !!p.ai,   // 不給班級、學號（個資）
@@ -288,7 +321,10 @@ export function viewFor(g, qmap, pi, now) {
       handCount: p.hand.length, handLimit: p.handLimit,
       next: { handDelta: p.next.handDelta, heal: !!p.next.heal, atkBuff: !!p.next.atkBuff }, cur: { atkBuff: !!p.cur.atkBuff },
       answered: p.answered, correct: p.correct,
+      done: p.done, playedCount: p.played.length,
+      attackUsed: i === pi ? p.attackUsed : undefined,
       hand: i === pi ? p.hand.map(c => publicCard(c, qmap)) : undefined,
+      played: i === pi ? p.played.map(c => ({ ...publicCard(c, qmap), ok: c.ok })) : undefined,   // 對手答過哪些、對錯，結算前看不到
     })),
   };
 }

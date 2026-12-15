@@ -8,6 +8,7 @@
 //     student 學生：對戰
 //   每筆資料都記著 schoolId，只能讀寫自己學校的資料。
 // ─────────────────────────────────────────────────────────────
+import { opsConfig, saveOpsConfig, runMaintenance, cloudflareUsage, evaluate, PLANS } from './usage.js';
 import { verifyGoogleToken } from './auth.js';
 import { Store, ConflictError } from './db.js';
 import { currentUser, createSession, dropSession, forgetSessions, meOf, maskName } from './session.js';
@@ -206,7 +207,7 @@ async function roomBanks(store, me, bankIds) {
   return { ids, names: list.map(x => x.name) };
 }
 /** 學生只拿得到和規則有關的設定，看不到數值公式 */
-const publicSettings = s => ({ turnSeconds: s.turnSeconds, revealSeconds: s.revealSeconds, handSize: s.handSize, classes: [], subjects: [] });
+const publicSettings = s => ({ turnSeconds: s.turnSeconds, lastCallSeconds: s.lastCallSeconds, revealSeconds: s.revealSeconds, handSize: s.handSize, classes: [], subjects: [] });
 
 function cleanNickname(v) {
   const s = str(v, 40).replace(/[<>"'`\\\u0000-\u001f\u200b-\u200f\u202a-\u202e]/g, '').replace(/\s+/g, ' ').trim();
@@ -335,6 +336,20 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       const code = str(b, 16);
       if (!(await store.get(`schools/${code}`))) notFound('找不到這間學校');
       return { account: await createStaffAccount(store, env, { schoolId: code, role: 'admin', username: body.username, name: body.name, email: body.email }) };
+    }
+
+    // ── 超級管理員：用量提醒與清理 ──
+    case 'GET ops/:': case 'PUT ops/:': case 'POST ops/:': {
+      superOnly(me);
+      const op = `${method} ${a}/${b}`;
+      if (op === 'GET ops/usage') {
+        const [cfg, snap] = await Promise.all([opsConfig(store), store.get('settings/_usage')]);
+        const cf = await cloudflareUsage(env, cfg.plan);
+        return { cfg, plans: Object.fromEntries(Object.entries(PLANS).map(([k, v]) => [k, v.name])), period: PLANS[cfg.plan].period, snapshot: snap || null, cf, ...evaluate(cfg.plan, snap, cf) };
+      }
+      if (op === 'PUT ops/settings') return { cfg: await saveOpsConfig(store, body || {}) };
+      if (op === 'POST ops/cleanup') return { snapshot: await runMaintenance(env) };
+      notFound('找不到這個功能');
     }
 
     // ── 帳號管理（超級管理員管註冊組；註冊組管老師、學生）──
@@ -650,6 +665,7 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       adminOnly(me);
       const s = {};
       for (const k of Object.keys(NUM_SETTINGS)) {
+        if (k === 'lastCallSeconds' && (body[k] === undefined || body[k] === null || body[k] === '')) body[k] = NUM_SETTINGS[k];   // 舊版畫面沒有這欄
         if (!isNum(body[k])) bad('設定值需為數字：' + k);
         s[k] = Number(body[k]);
       }
@@ -660,6 +676,7 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       if (body.subjects !== undefined) s.subjects = cleanSubjectList(body.subjects);
       if (!(s.handMin <= s.handSize && s.handSize <= s.handMax)) bad('需符合：最少 ≤ 預設 ≤ 最多');
       if (s.turnSeconds < 10 || s.turnSeconds > 300) bad('每回合時間需在 10～300 秒');
+      if (!(s.lastCallSeconds >= 10 && s.lastCallSeconds <= 300)) bad('對手結束後的剩餘時間需在 10～300 秒');
       await store.set(`settings/${sid}`, s, { merge: true });
       const ns = await settingsOf(store, sid);
       return { settings: ns, formulas: formulaText(ns) };

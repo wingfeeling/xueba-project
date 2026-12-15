@@ -15,6 +15,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
   let offset = 0;              // 伺服器時間 − 本機時間
   let destroyed = false, animating = false, resultShown = false, lastTick = 0, lastTurnNo = 0;
   let qOpen = null;            // 我目前開著的題目 { card, sent }
+  let justPlayed = null;       // 剛答完的牌（移到前面時播動畫）
   const queue = [];            // 等著播放的伺服器訊息
   let timer = null;
 
@@ -56,7 +57,9 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
 
   const now = () => Date.now() + offset;
   const me = () => view.me, opp = () => 1 - view.me;
-  const myTurn = () => view && !view.over && view.turn === me() && now() >= view.revealUntil;
+  const revealing = () => view && now() < view.revealUntil;
+  // 雙方同時作答：沒結算、沒公布答案、自己還沒按回合結束、時間還沒到 → 可以出牌
+  const myTurn = () => view && !view.over && !revealing() && !view.P[me()].done && now() < view.deadline + 1500;
 
   // ── 依序處理伺服器訊息（動畫播完才處理下一則）──
   async function pump() {
@@ -82,11 +85,6 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
     if (!FX) return;
     if (m.t === 'presence') { online = m.online; return render(); }
     if (m.t === 'opened') return showQuestion(m.card);
-    if (m.t === 'oppOpen') {
-      $('.stage').innerHTML = `<div class="ai-play">${cardHTML(m.card, { big: true })}<div class="ai-think">${esc(view.P[opp()].name)} 作答中<i>.</i><i>.</i><i>.</i></div></div>`;
-      return;
-    }
-    if (m.t === 'oppCancel') { $('.stage').innerHTML = ''; return; }
     if (m.t === 'error') {
       if (qOpen && !qOpen.sent) closeQuestion();
       if (qOpen && qOpen.sent) { qOpen = null; closeQuestion(); }
@@ -103,43 +101,62 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
   }
 
   async function playEvent(ev, nextView) {
-    if (ev.e === 'card') {
-      const mine = ev.pi === me();
-      if (mine && qOpen) {
+    if (ev.e === 'card') {   // 自己的作答結果（對手看不到）
+      if (qOpen) {
         markAnswer($('.qlayer'), ev.chosen, ev.answer, ev.explain, false);
-        await sleep(ev.ok ? 1100 : 1900);
+        await sleep(ev.ok ? 1000 : 1800);
         closeQuestion();
-      } else if (!mine) {
-        const st = $('.stage');
-        st.innerHTML = `<div class="ai-play">${cardHTML(ev.card, { big: true })}<div class="ai-think">${ev.ok ? '<b class="ok">答對！</b>' : '<b class="ng">答錯！</b>'}</div></div>`;
-        await sleep(900); st.innerHTML = '';
       }
-      const c = ev.card;
-      if (!ev.ok) await FX.miss(c);
-      else if (c.type === 'atk') {
-        await FX.attack(ev.pi, 1 - ev.pi, c.star, ev.hit, ev.shielded);
-        view.P[1 - ev.pi].hpPct = nextView.P[1 - ev.pi].hpPct; render();
-      }
-      else if (c.type === 'def') await FX.shield(ev.pi, c.star);
-      else await FX.skill(c.skill === 'jam' ? 1 - ev.pi : ev.pi, c.skill, c.star);
+      justPlayed = ev.card.id;   // 這張牌移到最前面時播一下動畫
     }
-    else if (ev.e === 'turnEnd') {
+    else if (ev.e === 'oppPlayed') { /* 對手又答了一張：畫面上只更新張數 */ }
+    else if (ev.e === 'done') {
+      if (ev.pi === opp() && !view.P[me()].done) {
+        const left = Math.max(0, Math.round((ev.deadline - now()) / 1000));
+        FX.banner(`${view.P[opp()].name} 已結束回合`, `你還剩 ${left} 秒作答`);
+      }
+    }
+    else if (ev.e === 'roundEnd') {
       closeQuestion(); $('.stage').innerHTML = '';
+      view = { ...view, revealUntil: Number.MAX_SAFE_INTEGER }; render();   // 結算時誰都不能出牌
+      await playClash(ev, nextView);
       const left = (nextView.revealUntil - now()) / 1000;
       if (ev.reveal.length && left > 0.3) {
-        view = { ...view, turn: -1 }; render();   // 公布答案時誰都不能出牌
+        const m = me(), o = opp();
         await showReveal($('.qlayer'), {
-          turnNo: ev.turnNo, name: view.P[ev.pi].name, items: ev.reveal, secs: left,
-          chooser: ev.pi === me() ? '你選' : '對手選', isAlive: () => !destroyed,
+          turnNo: ev.turnNo, secs: left, isAlive: () => !destroyed,
+          groups: [
+            { name: '你', items: ev.reveal.filter(h => h.pi === m), chooser: '你選' },
+            { name: view.P[o].name, items: ev.reveal.filter(h => h.pi === o), chooser: '對手選' },
+          ],
         });
       }
     }
-    else if (ev.e === 'turnStart') {
-      FX.banner(`第 ${ev.turnNo} 回合`, ev.pi === me() ? '輪到你了！' : `${nextView.P[ev.pi].name} 的回合`);
+    else if (ev.e === 'roundStart') {
+      FX.banner(`第 ${ev.turnNo} 回合`, '雙方同時作答！');
     }
     else if (ev.e === 'heal' && ev.healed) FX.heal(ev.pi);
     else if (ev.e === 'quit') FX.toastIn(ev.pi === me() ? '你離開了對戰' : '對手離開了對戰');
     else if (ev.e === 'abandon') FX.toastIn('對手離線太久，對戰結束');
+  }
+
+  /** 結算動畫：雙方的防禦 → 攻擊（同時）→ 技能 */
+  async function playClash(ev, nextView) {
+    const cl = ev.clash || [];
+    FX.banner(`第 ${ev.turnNo} 回合結算`, ev.reason === 'timeout' ? '時間到！' : '雙方都結束了');
+    await sleep(900);
+    const defs = cl.filter(r => r.def);
+    if (defs.length) await Promise.all(defs.map(r => FX.shield(r.pi, r.def)));
+    const atks = cl.filter(r => r.atk);
+    if (atks.length) {
+      await Promise.all(atks.map((r, k) => sleep(k * 250).then(() => FX.attack(r.pi, 1 - r.pi, r.atk.star, r.atk.hit, r.atk.shielded))));
+    } else {
+      FX.toastIn('雙方都沒有發動攻擊'); await sleep(900);
+    }
+    [0, 1].forEach(i => { view.P[i].hpPct = nextView.P[i].hpPct; });
+    render();
+    const sk = cl.flatMap(r => r.skills.map(s => ({ ...s, pi: r.pi })));
+    for (const s of sk) await FX.skill(s.skill === 'jam' ? 1 - s.pi : s.pi, s.skill, s.star);
   }
 
   function render() {
@@ -148,20 +165,30 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
     const top = $('.pl.top'), bot = $('.pl.bottom');
     top.dataset.p = o; bot.dataset.p = m;
     const off = '<span class="eff bad">📴 離線中</span>';
-    top.innerHTML = panelHTML(view.P[o], { active: view.turn === o, top: true, handCount: view.P[o].handCount, status: online[o] ? '' : off });
-    bot.innerHTML = panelHTML(view.P[m], { active: view.turn === m, top: false, handCount: view.P[m].hand.length });
-    const mine = myTurn();
-    $('.hand').innerHTML = view.P[m].hand.map(c => cardHTML(c, { idx: c.id, disabled: !mine || (c.type === 'atk' && view.attackUsed) })).join('');
+    const playing = !view.over && !revealing();
+    const prog = p => playing ? (p.done ? '<span class="eff done">✅ 已結束回合</span>' : `<span class="eff skl">✍ 作答中・已出 ${p.playedCount || 0} 張</span>`) : '';
+    top.innerHTML = panelHTML(view.P[o], { active: playing && !view.P[o].done, top: true, handCount: view.P[o].handCount, status: (online[o] ? '' : off) + prog(view.P[o]) });
+    bot.innerHTML = panelHTML(view.P[m], { active: playing && !view.P[m].done, top: false, handCount: view.P[m].hand.length, status: prog(view.P[m]) });
+    const mine = myTurn(), P = view.P[m];
+    // 答過的牌移到最前面：答對發亮、答錯變灰（結算前只有自己看得到）
+    const played = (P.played || []).map(c => cardHTML(c, { idx: '', played: c.ok ? 'ok' : 'ng', fresh: c.id === justPlayed })).join('');
+    justPlayed = null;
+    $('.hand').innerHTML = played + P.hand.map(c => cardHTML(c, { idx: c.id, disabled: !mine || (c.type === 'atk' && P.attackUsed) })).join('');
     $('.hand').classList.toggle('waiting', !mine);
     fitHand(root);
-    $('.end-turn').disabled = !mine || !!qOpen;
+    const btn = $('.end-turn');
+    btn.disabled = !mine || !!qOpen;
+    btn.textContent = playing && P.done ? '已結束，等待對手…' : '回合結束 ▶';
     $('.turn-no').textContent = `第 ${view.turnNo} 回合`;
-    $('.turn-who').textContent = view.over ? '對戰結束' : view.turn < 0 ? '公布答案中' : `${view.P[view.turn].name} 行動中`;
-    $('.hint').innerHTML = view.over ? '' : view.turn < 0 || now() < view.revealUntil ? '📖 公布本回合答案中…'
-      : !mine ? `等待 ${esc(view.P[o].name)} 出牌…`
-        : view.attackUsed ? '已出攻擊牌，可繼續出防禦／技能牌，或按「回合結束」'
-          : '點卡牌作答：每回合可出 <b>1 張攻擊牌</b>，防禦／技能牌不限';
+    $('.turn-who').textContent = view.over ? '對戰結束' : !playing ? '結算中' : view.P[o].done && !P.done ? '對手已結束！' : '雙方同時作答';
+    const lastCall = view.P[o].done && !P.done;
+    $('.hint').innerHTML = view.over ? '' : !playing ? '📖 結算、公布本回合答案中…'
+      : P.done ? `你已結束這回合，等待 ${esc(view.P[o].name)} 作答…（對手最多再 ${view.lastCallSeconds || 60} 秒）`
+        : lastCall ? `⏰ <b>${esc(view.P[o].name)} 已結束回合</b>，時間到還沒按「回合結束」，這回合沒答的牌就作廢`
+          : P.attackUsed ? '已出攻擊牌，可繼續出防禦／技能牌，或按「回合結束」'
+            : '雙方同時作答：每回合可出 <b>1 張攻擊牌</b>，防禦／技能牌不限，回合結束時一起結算';
     $('.blog').innerHTML = view.log.slice(-7).reverse().map(l => `<li class="${l.cls || ''}">${esc(l.text)}</li>`).join('');
+    root.querySelector('.timer')?.classList.toggle('last-call', lastCall);
   }
 
   function tickTimer() {
@@ -174,14 +201,14 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
     if (!view.over && now() >= view.deadline + 300 && Date.now() - lastTick > 2500) {
       lastTick = Date.now(); conn.send({ t: 'tick' });
     }
-    if (myTurn() && $('.hand').classList.contains('waiting') && !animating) render();
+    if (!animating && myTurn() === $('.hand').classList.contains('waiting')) render();   // 公布答案結束、時間到時更新可以出牌的狀態
   }
 
   // ── 操作 ──
   function onCard(id, el) {
     if (!myTurn() || qOpen || animating) return;
     const c = view.P[me()].hand.find(x => x.id === id); if (!c) return;
-    if (c.type === 'atk' && view.attackUsed) {
+    if (c.type === 'atk' && view.P[me()].attackUsed) {
       el.classList.remove('nope'); void el.offsetWidth; el.classList.add('nope');
       return FX.toastIn('每回合只能使用一張攻擊牌');
     }
@@ -229,7 +256,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
       if (destroyed) return;
       showResult($('.qlayer'), {
         win, title: view.winner < 0 ? 'DRAW' : win ? 'VICTORY' : 'DEFEAT',
-        sub: (view.winner < 0 ? '對戰中止' : win ? '你贏了！' : '再接再厲！') + (reason ? `（${reason}）` : ''),
+        sub: (view.winner < 0 ? (view.endReason === 'draw' ? '雙方同時倒下，平手！' : '對戰中止') : win ? '你贏了！' : '再接再厲！') + (reason ? `（${reason}）` : ''),
         stats: [[view.turnNo, '回合'], [P[m].answered, '作答'], [P[m].correct, '答對'], [P[m].answered ? Math.round(P[m].correct / P[m].answered * 100) + '%' : '—', '正確率']],
         history: review, players: P, startPi: m, showPlayerTabs: false, chooserFor: () => '你選',
         onBack: () => { destroy(); onExit?.(); },

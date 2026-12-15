@@ -121,6 +121,7 @@ function route() {
     case 'admin': return user.role === 'admin' ? viewAdmin(arg || 'grades') : go('#/');
     case 'analytics': return staff ? viewAnalyticsPage() : go('#/');
     case 'super': return user.role === 'super' ? viewSuper() : go('#/');
+    case 'usage': return user.role === 'super' ? viewUsage() : go('#/');
     default:
       if (user.role === 'student') return viewStudentHome();
       if (user.role === 'teacher') return go('#/teacher/rooms');
@@ -136,7 +137,7 @@ function renderTop(user, name) {
     student: [['#/home', '🏠 大廳']],
     teacher: [['#/teacher/rooms', '🏟 教室'], ['#/teacher/banks', '📚 題庫'], ['#/analytics', '📊 學習分析']],
     admin: [['#/admin/grades', '📥 成績匯入'], ['#/admin/accounts', '👥 帳號管理'], ['#/admin/settings', '⚙ 數值設定'], ['#/teacher/rooms', '🏟 教室'], ['#/teacher/banks', '📚 題庫'], ['#/analytics', '📊 學習分析'], ['#/admin/data', '💾 資料備份']],
-    super: [['#/super', '🏫 學校管理']],
+    super: [['#/super', '🏫 學校管理'], ['#/usage', '📈 用量']],
   }[user.role] || [];
   // 目前所在的頁面（#/admin、#/teacher 沒寫分頁時，等於第一個分頁）
   const here = { '#/admin': '#/admin/grades', '#/teacher': '#/teacher/rooms' }[location.hash.replace(/\/$/, '')] || location.hash;
@@ -511,10 +512,12 @@ function rulesHTML(s, staff, room) {
     <h3>規則速覽</h3>
     <ul>
       <li>點卡牌 → 回答四選一題目，答對才發動。</li>
-      <li>每回合只能出 <b>1 張攻擊牌</b>，防禦、技能牌不限。</li>
+      <li><b>雙方同時作答</b>：每回合只能出 <b>1 張攻擊牌</b>，防禦、技能牌不限。</li>
       <li>卡牌星級越高，題目越難、效果越強。</li>
       <li>你的血量、攻擊、防禦等級來自段考成績（Lv.1～Lv.10）。</li>
-      <li>按「回合結束」後換對手，每回合 <b>${s.turnSeconds || 60} 秒</b>，超時視同放棄攻擊。</li>
+      <li>每回合 <b>${s.turnSeconds || 120} 秒</b>。一方先按「回合結束」，另一方最多只剩 <b>${s.lastCallSeconds || 60} 秒</b>；時間到還沒按，沒答的牌就作廢。</li>
+      <li>作答時只看得到自己答對或答錯：答過的牌移到最前面，答對發亮、答錯變灰。</li>
+      <li>雙方都結束（或時間到）才一起結算：先套用這回合答對的防禦，再同時計算攻擊。雙方同時倒下時，剩餘血量比例高的贏。</li>
       <li>技能牌在下一回合生效。</li>
       <li>每回合結束會公布本回合的答案 ${s.revealSeconds ?? 5} 秒；對戰結束後可以回顧整場題目。</li>
     </ul>
@@ -1536,6 +1539,8 @@ async function adminSettings(v, u, alive = () => true) {
     <div class="formula"><b>技能影響後最少</b><input type="number" name="handMin" min="1" max="12" value="${s.handMin}"> 張，<b>最多</b><input type="number" name="handMax" min="1" max="15" value="${s.handMax}"> 張</div>
     <div class="formula"><b>回合結束看答案</b><input type="number" name="revealSeconds" min="0" max="30" value="${s.revealSeconds}"> 秒</div>
     <div class="formula"><b>每回合時間</b><input type="number" name="turnSeconds" min="10" max="300" value="${s.turnSeconds}"> 秒</div>
+    <div class="formula"><b>對手先結束後，最多再</b><input type="number" name="lastCallSeconds" min="10" max="300" value="${s.lastCallSeconds ?? 60}"> 秒</div>
+    <div class="formula sub">雙方同時作答：一方先按「回合結束」，另一方剩下的時間縮成這個秒數（本來剩的比較少就不變）。</div>
     <p class="note">修改後，新開始的對戰才會套用。</p>
     <div class="row"><button class="btn primary">儲存</button><button type="button" class="btn ghost" id="sreset">恢復預設</button></div>
   </form>`;
@@ -1544,7 +1549,7 @@ async function adminSettings(v, u, alive = () => true) {
   f.onsubmit = e => {
     e.preventDefault();
     const fd = new FormData(f), n = k => Number(fd.get(k));
-    const ns = { hpMul: n('hpMul'), defMul: n('defMul'), handSize: n('handSize'), handMin: n('handMin'), handMax: n('handMax'), turnSeconds: n('turnSeconds'), revealSeconds: n('revealSeconds'),
+    const ns = { hpMul: n('hpMul'), defMul: n('defMul'), handSize: n('handSize'), handMin: n('handMin'), handMax: n('handMax'), turnSeconds: n('turnSeconds'), lastCallSeconds: n('lastCallSeconds'), revealSeconds: n('revealSeconds'),
       atkSubjects: pickedSubjects(f, 'atkSubjects'), defSubjects: pickedSubjects(f, 'defSubjects'), hpSubjects: pickedSubjects(f, 'hpSubjects'),
       subjects: subjectUniverse(s, [...f.querySelectorAll('.subj-group[data-key="atkSubjects"] input')].map(x => x.value)) };
     if (!ns.atkSubjects.length) return toast('請至少勾選一個攻擊力科目', 'bad');
@@ -1581,6 +1586,7 @@ function viewSuper() {
     if (!alive()) return;
     app.innerHTML = `
     <section class="page">
+      <div id="usage-alert"></div>
       <div class="room-grid">
         <form class="panel" id="newschool">
           <h2>🏫 新增學校</h2>
@@ -1617,6 +1623,7 @@ function viewSuper() {
         if (r.registrar) showCodes(`「${o.name}」已建立，註冊組帳號如下`, [r.registrar], o.code.toLowerCase(), o.name);
       });
     };
+    usageAlert(app.querySelector('#usage-alert'));
     const allRegs = schools.flatMap(s => s.registrars);
     bindAccountActions(app.querySelector('.school-list'), () => allRegs, viewSuper);
     app.querySelector('.school-list').addEventListener('click', async e => {
@@ -1648,6 +1655,90 @@ function viewSuper() {
         };
       }
     });
+  });
+}
+
+// ── 用量提醒（超級管理員）──────────────────────────────────
+const fmtNum = n => n == null ? '—' : Math.round(n).toLocaleString('zh-TW');
+const fmtBytes = n => n == null ? '—' : n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : (n / 1e3).toFixed(0) + ' KB';
+const fmtUsed = (it, v) => v == null ? '—' : it.unit === 'bytes' ? fmtBytes(v) : fmtNum(v) + ' ' + it.unit;
+const LEVEL = { ok: ['ok', '正常'], warn: ['warn', '注意'], bad: ['bad', '快到上限'], unknown: ['', '沒有資料'] };
+const COL_NAME = { battles: '對戰紀錄', logs: '登入／進教室紀錄', sessions: '登入憑證', images: '題目的圖', bankSecrets: '題庫題目', banks: '題庫摘要', librarySecrets: '分享題庫題目', library: '分享題庫摘要', accounts: '帳號', grades: '成績', studentStats: '學生累計成績', mastery: '熟練度', rooms: '教室', schools: '學校', logins: '登入名稱', emails: 'Gmail 綁定', settings: '設定' };
+
+/** 需要提醒的項目（給學校管理頁上方的提示條用） */
+function usageWarnings(u) {
+  const out = u.items.filter(x => x.level === 'warn' || x.level === 'bad').map(x => ({ level: x.level, text: `${x.label}已用 ${x.pct}%${x.soft ? '（超過內含量會開始計費）' : ''}` }));
+  const d = u.forecast?.daysLeft;
+  if (d != null && d < 60) out.push({ level: d < 14 ? 'bad' : 'warn', text: `照最近的成長速度，資料庫大約 ${d} 天後會滿` });
+  const at = u.snapshot?.at;
+  if (!at || Date.now() - at > 2 * 86400000) out.push({ level: 'warn', text: at ? '每天的自動清理已經超過兩天沒有執行' : '還沒有執行過自動清理（部署後第一個凌晨會自動執行，也可以到「用量」頁按「立即清理」）' });
+  return out;
+}
+async function usageAlert(box) {
+  try {
+    const u = await R.opsUsage();
+    const w = usageWarnings(u);
+    if (!w.length || !box.isConnected) return;
+    const bad = w.some(x => x.level === 'bad');
+    box.innerHTML = `<div class="usage-banner ${bad ? 'bad' : 'warn'}"><b>${bad ? '⚠ 用量快到上限' : '⚠ 用量提醒'}</b><ul>${w.map(x => `<li>${esc(x.text)}</li>`).join('')}</ul><a class="btn ghost sm" href="#/usage">查看用量</a></div>`;
+  } catch { }
+}
+
+function viewUsage() {
+  app.innerHTML = loadingHTML('向 Cloudflare 查詢用量…');
+  page(async alive => {
+    const u = await R.opsUsage();
+    if (!alive()) return;
+    const snap = u.snapshot, cf = u.cf, w = usageWarnings(u);
+    const daily = u.period === 'day';
+    const bar = x => x.pct == null ? '<div class="ubar"><i style="width:0"></i></div>' : `<div class="ubar ${x.level}"><i style="width:${Math.min(100, x.pct)}%"></i></div>`;
+    const cols = snap ? Object.entries(snap.cols || {}).sort((a, b) => b[1].bytes - a[1].bytes) : [];
+    const lc = snap?.lastCleanup;
+    const f = u.forecast || {};
+    app.innerHTML = `
+    <section class="page">
+      ${w.length ? `<div class="usage-banner ${w.some(x => x.level === 'bad') ? 'bad' : 'warn'}"><b>需要注意</b><ul>${w.map(x => `<li>${esc(x.text)}</li>`).join('')}</ul></div>` : '<div class="usage-banner ok"><b>✓ 目前各項用量都正常</b></div>'}
+      <div class="panel">
+        <div class="sec-head"><h2>📈 Cloudflare 用量（${esc(u.plans[u.cfg.plan])}，${daily ? '今天' : '這個月'}）</h2><button class="btn ghost sm" id="u-reload">重新整理</button></div>
+        <p class="note">${daily ? '免費方案的每日額度在台灣時間每天早上 8 點重置。用完之後，當天剩下的時間網站會連不上資料庫。' : '付費方案沒有每日上限；超過每月內含量的部分，Cloudflare 會向綁定的付款方式按用量收費。'}70% 以上顯示「注意」，90% 以上顯示「快到上限」。</p>
+        <div class="tbl-wrap"><table class="tbl"><thead><tr><th>項目</th><th>已使用</th><th>${daily ? '每日上限' : '上限／每月內含量'}</th><th style="min-width:140px">比例</th><th>狀態</th></tr></thead><tbody>
+        ${u.items.map(x => `<tr><td>${esc(x.label)}${x.note ? `<div class="note">${esc(x.note)}</div>` : ''}</td><td>${fmtUsed(x, x.used)}</td><td>${fmtUsed(x, x.limit)}${x.soft ? '<div class="note">內含量</div>' : ''}</td><td>${bar(x)}${x.pct == null ? '' : `<small>${x.pct}%</small>`}</td><td><span class="tag ${LEVEL[x.level][0]}">${LEVEL[x.level][1]}</span></td></tr>`).join('')}
+        </tbody></table></div>
+        ${!cf.configured ? `<p class="note">目前只看得到資料庫大小。要看每天的讀寫量和請求數，請在 Cloudflare 網頁（Workers & Pages › xueba › 設定 › 變數和機密）加上變數 <code>CF_ACCOUNT_ID</code>（帳戶 ID）和秘密 <code>CF_API_TOKEN</code>（API 權杖，權限只要「帳戶分析：讀取」）。步驟見架設說明。</p>` : ''}
+        ${cf.configured && Object.keys(cf.errors || {}).length ? `<p class="note">有些項目查不到：${Object.values(cf.errors).map(esc).join('；')}。請確認 API 權杖有「帳戶分析：讀取」權限、帳戶 ID 正確。</p>` : ''}
+        ${f.perDay != null ? `<p class="note">最近資料庫每天大約${f.perDay >= 0 ? '增加' : '減少'} ${fmtBytes(Math.abs(f.perDay))}${f.daysLeft != null ? `，照這個速度大約 <b>${f.daysLeft} 天</b>後會到上限` : ''}。</p>` : ''}
+      </div>
+      <div class="room-grid">
+        <form class="panel" id="ops">
+          <h2>⚙ 方案與自動清理</h2>
+          <label>目前的 Cloudflare 方案（用來判斷上限）<select name="plan">${Object.entries(u.plans).map(([k, v]) => `<option value="${k}" ${k === u.cfg.plan ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
+          <label>對戰紀錄保存天數（30～730）<input name="battleDays" type="number" min="30" max="730" value="${u.cfg.battleDays}"></label>
+          <label>登入、進教室紀錄保存天數（30～730）<input name="logDays" type="number" min="30" max="730" value="${u.cfg.logDays}"></label>
+          <button class="btn primary">儲存</button>
+          <p class="note">每天台灣時間凌晨 3:17 自動清掉超過保存天數的紀錄，還有過期的登入憑證。學生的累計成績和題目熟練度另外存，不會被清掉；學習分析只看得到保存天數以內的對戰明細。<br>為了不一次用掉太多寫入額度，每天每種紀錄最多清 1,000 筆，舊資料很多時會分幾天清完。清掉後空出來的空間會先拿來放新資料，資料庫大小不一定馬上變小，但不會再一直長大。</p>
+        </form>
+        <div class="panel">
+          <div class="sec-head"><h2>🧹 資料庫內容</h2><button class="btn ghost sm" id="u-clean">立即清理並重新計算</button></div>
+          <p class="note">${snap ? `上次計算：${fmtTime(snap.at)}　資料庫大小：<b>${fmtBytes(snap.dbBytes)}</b>` : '還沒有計算過。部署後第一個凌晨會自動執行，也可以按右上角的按鈕。'}</p>
+          ${lc ? `<p class="note">上次清理：${fmtTime(lc.at)}，清掉對戰紀錄 ${fmtNum(lc.battles)} 筆、登入／進教室紀錄 ${fmtNum(lc.logs)} 筆、過期登入 ${fmtNum(lc.sessions)} 筆${lc.more ? '（還有舊資料，明天會繼續清）' : ''}。</p>` : ''}
+          ${cols.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>資料</th><th>筆數</th><th>大小</th></tr></thead><tbody>${cols.map(([k, v]) => `<tr><td>${esc(COL_NAME[k] || k)}</td><td>${fmtNum(v.n)}</td><td>${fmtBytes(v.bytes)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+        </div>
+      </div>
+    </section>`;
+    app.querySelector('#u-reload').onclick = () => viewUsage();
+    const of = app.querySelector('#ops');
+    of.onsubmit = e => {
+      e.preventDefault(); const fd = new FormData(of);
+      busy(of.querySelector('button'), async () => { await R.saveOps({ plan: fd.get('plan'), battleDays: Number(fd.get('battleDays')), logDays: Number(fd.get('logDays')) }); toast('已儲存', 'good'); viewUsage(); });
+    };
+    app.querySelector('#u-clean').onclick = async e => {
+      if (!(await ask(`現在清掉超過保存天數的紀錄（對戰 ${u.cfg.battleDays} 天、登入 ${u.cfg.logDays} 天）並重新計算資料庫大小？清掉的紀錄無法復原。`, { ok: '清理' }))) return;
+      busy(e.target, async () => {
+        const r = await R.runCleanup(); const c = r.snapshot.lastCleanup;
+        toast(`已清掉對戰紀錄 ${c.battles} 筆、登入紀錄 ${c.logs} 筆、過期登入 ${c.sessions} 筆`, 'good');
+        viewUsage();
+      });
+    };
   });
 }
 
