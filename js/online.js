@@ -258,7 +258,7 @@ export function startOnlineBattle(root, { battleId, user, onExit }) {
         win, title: view.winner < 0 ? 'DRAW' : win ? 'VICTORY' : 'DEFEAT',
         sub: (view.winner < 0 ? (view.endReason === 'draw' ? '雙方同時倒下，平手！' : '對戰中止') : win ? '你贏了！' : '再接再厲！') + (reason ? `（${reason}）` : ''),
         stats: [[view.turnNo, '回合'], [P[m].answered, '作答'], [P[m].correct, '答對'], [P[m].answered ? Math.round(P[m].correct / P[m].answered * 100) + '%' : '—', '正確率']],
-        history: review, players: P, startPi: m, showPlayerTabs: false, chooserFor: () => '你選',
+        gain: view.gain, history: review, players: P, startPi: m, showPlayerTabs: false, chooserFor: () => '你選',
         onBack: () => { destroy(); onExit?.(); },
       });
       if (win) FX.confetti();

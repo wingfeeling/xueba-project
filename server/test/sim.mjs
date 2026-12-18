@@ -220,6 +220,41 @@ ok(totalCorrect === v.P[0].correct + v.P[1].correct, `答對題數一致（${tot
   }
   ok(same && ms.some(m => Object.keys(m.data.q).length), '熟練度與作答結果一致（答對的題目記下等級，題目編號不含題庫編號）');
 }
+console.log('▶ 8. 個人等級、精元值');
+{
+  const { growthOf, expGain, totalAvg } = await import('../src/formula.js');
+  const gr = Object.fromEntries((imp.records || []).map(x => [x.studentNo, x]));
+  const essOk = rec.players.every(p => p.gain.ess === rec.answers.filter(a => a.studentNo === p.studentNo && a.correct).reduce((s, a) => s + a.star, 0));
+  ok(essOk, '精元值 = 這場答對題目的星數加總：' + rec.players.map(p => `${p.name} +${p.gain.ess}`).join('、'));
+  ok(rec.players.every(p => p.hpTaken <= p.dmgDealt && p.hpTaken > 0) && rec.players.some(p => p.hpTaken < p.dmgDealt || rec.players.every(x => x.hpLeft > 0)), '經驗值只算真的打掉的血量（最後一擊多出來的傷害不算）：' + rec.players.map(p => `${p.name} 傷害 ${p.dmgDealt}、打掉 ${p.hpTaken}`).join('、'));
+  ok(rec.players.every(p => p.gain.exp >= 0 && Number.isInteger(p.gain.exp)), '經驗值：' + rec.players.map(p => `${p.name} 打掉 ${p.hpTaken} 血 → +${p.gain.exp}`).join('、'));
+  ok(P[0].view.gain && P[0].view.gain.exp === rec.players[0].gain.exp && P[1].view.gain.ess === rec.players[1].gain.ess, '結算畫面拿到自己的經驗值、精元值');
+  const no = rec.players[0].studentNo, tk = TK[no];
+  let me = await call('GET', 'me', null, tk);
+  const g = me.growth;
+  ok(g && g.essFree === rec.players[0].gain.ess && g.level >= 1 && g.expInto + (g.level > 1 ? 1 : 0) >= 0, `學生拿到自己的成長資料：Lv.${g?.level}、精元值 ${g?.essFree}`);
+  ok(!JSON.stringify(me).match(/"(exp|essTotal|atk|def|hp)":\s*\d/), '學生拿不到經驗值累計、能力實際數值');
+  let r = await call('POST', 'me/alloc', { stat: 'atk', n: 1 }, tk);
+  ok(g.pointsFree ? r.ok : r.status === 400, g.pointsFree ? '有能力點數可以加點' : '沒有能力點數時不能加點');
+  r = await call('POST', 'me/infuse', { stat: 'atk', amount: g.essFree + 1 }, tk);
+  ok(r.status === 400, '精元值不夠時灌不進去');
+  if (g.essFree >= 2) {
+    r = await call('POST', 'me/infuse', { stat: 'hp', amount: 1 }, tk);
+    const r2 = await call('POST', 'me/infuse', { stat: 'def', amount: g.essFree - 1 }, tk);
+    ok(r.ok && r2.ok && r2.growth.essFree === 0 && r2.growth.stat.hp.into === 1 && r2.growth.stat.def.into + 50 * r2.growth.stat.def.plus >= 0, '灌精元值：精元值扣掉、進度增加');
+    const both = await Promise.all([call('POST', 'me/infuse', { stat: 'atk', amount: 1 }, tk), call('POST', 'me/infuse', { stat: 'atk', amount: 1 }, tk)]);
+    ok(both.every(x => x.status === 400), '精元值用完後同時送出也不會多扣');
+  }
+  r = await call('POST', 'me/infuse', { stat: 'mp', amount: 1 }, tk);
+  ok(r.status === 400, '不正確的能力會被拒絕');
+  r = await call('POST', 'me/alloc', { stat: 'atk' }, REG);
+  ok(r.status === 403, '只有學生可以加點');
+  // 公式
+  ok(growthOf({ exp: 100 }).level === 2 && growthOf({ exp: 99 }).level === 1 && growthOf({ exp: 220 }).level === 3 && growthOf({ exp: 220 }).pointsTotal === 6, '升級：100 經驗升 Lv.2、再 120 升 Lv.3，每級 3 點');
+  ok(growthOf({ essTotal: 200, essAtk: 110 }).stat.atk.plus === 2 && growthOf({ essTotal: 200, essAtk: 110 }).essFree === 90, '精元值：第 1 點 50、第 2 點 60');
+  ok(expGain(500, 70, 80) === 60 && expGain(500, 40, 95) === 100 && expGain(500, 95, 40) === 25 && expGain(500, 70, null) === 50, '經驗值倍率：弱挑戰強最多 ×2、強打弱最少 ×0.5、電腦 ×1');
+  void gr; void totalAvg;
+}
 console.log(`\n  📊 本場：${v.turnNo} 回合、${rec.answers.length} 題`);
 console.log(`     房間儲存寫入 ${rec._rows} 筆；D1：開局讀約 4 列，結束時寫入整場紀錄與統計`);
 

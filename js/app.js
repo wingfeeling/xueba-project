@@ -117,6 +117,7 @@ function route() {
     case 'profile': return viewProfile();
     case 'room': return user.role === 'super' ? go('#/') : viewRoom(decodeURIComponent(arg));
     case 'battle': return user.role === 'student' ? viewBattle() : go('#/');
+    case 'growth': return user.role === 'student' ? viewGrowth() : go('#/');
     case 'teacher': return staff ? viewTeacher(arg || 'rooms') : go('#/');
     case 'admin': return user.role === 'admin' ? viewAdmin(arg || 'grades') : go('#/');
     case 'analytics': return staff ? viewAnalyticsPage() : go('#/');
@@ -134,7 +135,7 @@ function renderTop(user, name) {
   document.body.dataset.view = user ? (name || 'home') : 'login';
   if (!user || user.mustChange) { topbar.innerHTML = ''; return; }
   const links = {
-    student: [['#/home', '🏠 大廳']],
+    student: [['#/home', '🏠 大廳'], ['#/growth', '💪 我的能力']],
     teacher: [['#/teacher/rooms', '🏟 教室'], ['#/teacher/banks', '📚 題庫'], ['#/analytics', '📊 學習分析']],
     admin: [['#/admin/grades', '📥 成績匯入'], ['#/admin/accounts', '👥 帳號管理'], ['#/admin/settings', '⚙ 數值設定'], ['#/teacher/rooms', '🏟 教室'], ['#/teacher/banks', '📚 題庫'], ['#/analytics', '📊 學習分析'], ['#/admin/data', '💾 資料備份']],
     super: [['#/super', '🏫 學校管理'], ['#/usage', '📈 用量']],
@@ -413,16 +414,25 @@ function viewProfile() {
 }
 
 // ── 學生大廳 ──────────────────────────────────────────────
-function levelCard(kind, lv) {
-  const t = { hp: ['❤', '血量'], atk: ['⚔', '攻擊'], def: ['🛡', '防禦'] }[kind];
-  return `<div class="stat ${kind}"><span>${t[0]} ${t[1]}</span><b>Lv.${lv}</b>
-    <div class="lvbar">${Array.from({ length: 10 }, (_, i) => `<i class="${i < lv ? 'on' : ''}"></i>`).join('')}</div></div>`;
+const STAT_NAME = { hp: ['❤', '血量'], atk: ['⚔', '攻擊'], def: ['🛡', '防禦'] };
+/** 等級格：超過 Lv.10 時格子全亮並發光 */
+const lvBarHTML = lv => `<div class="lvbar ${lv > 10 ? 'over' : ''}">${Array.from({ length: 10 }, (_, i) => `<i class="${i < lv ? 'on' : ''}"></i>`).join('')}</div>`;
+function levelCard(kind, lv, plus) {
+  const t = STAT_NAME[kind];
+  return `<div class="stat ${kind}"><span>${t[0]} ${t[1]}${plus ? ` <em class="plus">+${plus}</em>` : ''}</span><b>Lv.${lv}</b>${lvBarHTML(lv)}</div>`;
+}
+/** 個人等級＋經驗條 */
+function myLevelHTML(g) {
+  if (!g) return '';
+  return `<div class="mylv"><span class="mylv-badge">Lv.<b>${g.level}</b></span>
+    <div class="mylv-bar"><div class="xpbar"><i style="width:${Math.min(100, g.expInto / g.expNeed * 100)}%"></i></div>
+    <small>經驗值 ${g.expInto.toLocaleString()} / ${g.expNeed.toLocaleString()}</small></div></div>`;
 }
 
 function viewStudentHome() {
   app.innerHTML = loadingHTML();
   page(async alive => {
-    const { me: u, levels: lv, record: rec } = await R.studentHome();
+    const { me: u, levels: lv, growth: gr, record: rec } = await R.studentHome();
     if (!alive()) return;
     session.set(u); renderTop(u, 'home');
     app.innerHTML = `
@@ -431,8 +441,9 @@ function viewStudentHome() {
         ${avatarHTML(u.display, 'xl', u.photo)}
         <div class="ph-info">
           <div class="ph-name">${esc(u.display)}</div>
-          <div class="ph-exam">${lv ? `依據：${esc(lv.exam || '最近一次段考')}` : '⚠ 還沒有你的段考成績，請洽註冊組'}　<a href="#/profile">✏ 設定暱稱</a></div>
-          ${lv ? `<div class="statgrid">${levelCard('hp', lv.hpLv)}${levelCard('atk', lv.atkLv)}${levelCard('def', lv.defLv)}</div>` : ''}
+          ${myLevelHTML(gr)}
+          <div class="ph-exam">${lv ? '' : '⚠ 還沒有你的成績資料，請洽註冊組　'}<a href="#/growth">💪 我的能力${gr && (gr.pointsFree || gr.essFree >= 50) ? ' <span class="dot-new">可以加點</span>' : ''}</a>　<a href="#/profile">✏ 設定暱稱</a></div>
+          ${lv ? `<div class="statgrid">${['hp', 'atk', 'def'].map(k => levelCard(k, lv[k + 'Lv'], gr?.stat?.[k]?.plus)).join('')}</div>` : ''}
         </div>
         <div class="ph-rec">
           <div><b>${rec.answered}</b><span>作答題數</span></div>
@@ -505,6 +516,163 @@ function bindRoomFinder(u) {
   };
 }
 
+// ── 我的能力（學生）────────────────────────────────────────
+// 個人等級、剩餘能力點數、精元值；三項能力各有「加點」與「長按灌精元」按鈕。
+// 只顯示等級和「+N」，不顯示任何實際數值與公式（都在伺服器上計算）。
+function viewGrowth() {
+  app.innerHTML = loadingHTML();
+  page(async alive => {
+    const r = await R.studentHome();
+    if (!alive()) return;
+    session.set(r.me); renderTop(r.me, 'growth');
+    let G = r.growth, LV = r.levels;
+    if (!G) { app.innerHTML = '<section class="page"><div class="panel empty">暫時讀不到你的能力資料，請重新整理。</div></section>'; return; }
+    const KEYS = ['hp', 'atk', 'def'];
+    app.innerHTML = `
+    <section class="page growth">
+      <div class="panel g-head">
+        ${avatarHTML(r.me.display, 'lg', r.me.photo)}
+        <div class="g-info">
+          <div class="ph-name">${esc(r.me.display)}</div>
+          <div id="g-mylv"></div>
+        </div>
+        <div class="g-wallet">
+          <div class="g-pts"><b id="g-pts">0</b><span>剩餘能力點數</span></div>
+          <div class="g-ess"><b id="g-ess">0</b><span>💠 精元值</span></div>
+        </div>
+      </div>
+      <div class="g-cards">
+        ${KEYS.map(k => `
+        <div class="panel g-card ${k}" data-k="${k}">
+          <div class="g-top"><span class="g-name">${STAT_NAME[k][0]} ${STAT_NAME[k][1]}</span><span class="g-lv">Lv.<b>1</b></span></div>
+          <div class="g-plus-wrap"><span class="g-plus">+0</span></div>
+          <div class="g-lvbar"></div>
+          <div class="g-next"><span>下一點需要精元值</span><b class="g-need-t">0 / 0</b></div>
+          <div class="xpbar ess"><i></i></div>
+          <div class="g-btns">
+            <button class="btn ghost g-alloc" title="用 1 點能力點數">＋1 能力點</button>
+            <button class="btn primary g-infuse">💠 長按灌精元</button>
+          </div>
+        </div>`).join('')}
+      </div>
+      <div class="panel note g-help">
+        <p>⭐ 對戰打掉對手越多血量，得到的經驗值越多；挑戰比你強的同學，經驗值更多。每升一級可以得到能力點數。</p>
+        <p>💠 每答對一題就能得到精元值，題目星級越高越多。長按「灌精元」把精元值灌進能力，按越久灌越快。灌滿一格，能力就 +1。</p>
+        <p>加下去的點數、灌進去的精元值都不能退回，想清楚再加喔！</p>
+      </div>
+    </section>`;
+    const $ = s => app.querySelector(s);
+    const cardOf = k => app.querySelector(`.g-card[data-k="${k}"]`);
+    const pressing = {}, pending = { hp: 0, atk: 0, def: 0 };
+    let queue = Promise.resolve(), inflight = 0, lvTimer = null;
+    const idle = () => !inflight && !KEYS.some(k => pending[k] || pressing[k]);
+
+    function draw() {
+      $('#g-mylv').innerHTML = myLevelHTML(G);
+      $('#g-pts').textContent = G.pointsFree;
+      $('#g-ess').textContent = G.essFree.toLocaleString();
+      for (const k of KEYS) {
+        const c = cardOf(k), st = G.stat[k], lv = LV ? LV[k + 'Lv'] : null;
+        c.querySelector('.g-lv b').textContent = lv ?? '—';
+        c.querySelector('.g-lvbar').innerHTML = lv ? lvBarHTML(lv) : '';
+        c.querySelector('.g-plus').textContent = '+' + st.plus;
+        c.querySelector('.g-need-t').textContent = `${st.into.toLocaleString()} / ${st.need.toLocaleString()}`;
+        c.querySelector('.xpbar.ess i').style.width = Math.min(100, st.into / st.need * 100) + '%';
+        c.querySelector('.g-alloc').disabled = G.pointsFree < 1;
+        c.querySelector('.g-infuse').classList.toggle('empty', G.essFree < 1);
+      }
+      app.querySelector('.g-head').classList.toggle('has-pts', G.pointsFree > 0);
+    }
+    /** 能力 +1：發光、+N 跳一下 */
+    function celebrate(k) {
+      const c = cardOf(k);
+      c.classList.remove('glow'); void c.offsetWidth; c.classList.add('glow');
+      const fl = document.createElement('span'); fl.className = 'g-float'; fl.textContent = '+1';
+      c.querySelector('.g-plus-wrap').appendChild(fl);
+      setTimeout(() => fl.remove(), 1200);
+      setTimeout(() => c.classList.remove('glow'), 1300);
+    }
+    /** 伺服器回傳的最新資料：沒有還在灌、還沒送出的精元時才整個換掉 */
+    function apply(res) {
+      if (res.levels) {
+        const old = LV; LV = res.levels;
+        clearTimeout(lvTimer);
+        lvTimer = setTimeout(() => {
+          for (const k of KEYS) if (old && LV[k + 'Lv'] > old[k + 'Lv']) { const b = cardOf(k).querySelector('.g-lv'); b.classList.remove('up'); void b.offsetWidth; b.classList.add('up'); }
+        }, 50);
+      }
+      if (idle()) G = res.growth;
+      draw();
+    }
+    function send(fn) {
+      inflight++;
+      queue = queue.then(fn).then(res => { inflight--; apply(res); }).catch(async e => {
+        inflight--;
+        toast(e.message || '儲存失敗', 'bad');
+        KEYS.forEach(k => { pending[k] = 0; pressing[k] = null; });
+        try { const x = await R.studentHome(); G = x.growth; LV = x.levels; draw(); } catch { }
+      });
+    }
+    function flush(k) {
+      const n = pending[k]; if (!n) return;
+      pending[k] = 0;
+      send(() => R.infuse(k, n));
+    }
+
+    // ── 用能力點數 ──
+    for (const k of KEYS) {
+      const c = cardOf(k);
+      c.querySelector('.g-alloc').onclick = () => {
+        if (G.pointsFree < 1) return;
+        G.pointsFree--; G.stat[k].plus++;
+        draw(); celebrate(k);
+        send(() => R.allocPoint(k, 1));
+      };
+
+      // ── 長按灌精元：按越久灌越快 ──
+      const btn = c.querySelector('.g-infuse');
+      btn.oncontextmenu = e => e.preventDefault();
+      const stop = () => {
+        if (!pressing[k]) return;
+        cancelAnimationFrame(pressing[k].raf); clearInterval(pressing[k].iv);
+        pressing[k] = null; btn.classList.remove('on'); c.classList.remove('pouring');
+        flush(k);
+      };
+      btn.onpointerdown = e => {
+        if (e.button !== undefined && e.button !== 0) return;
+        e.preventDefault();
+        if (G.essFree < 1) return toast('精元值不夠了，多答對題目就能累積', 'bad');
+        try { btn.setPointerCapture(e.pointerId); } catch { }
+        const t0 = performance.now(); let last = t0, acc = 0;
+        const p = pressing[k] = { raf: 0, iv: setInterval(() => flush(k), 700) };
+        btn.classList.add('on'); c.classList.add('pouring');
+        const step = now => {
+          if (pressing[k] !== p) return;
+          const dt = Math.min(0.1, (now - last) / 1000), sec = (now - t0) / 1000; last = now;
+          const rate = 12 * Math.pow(1 + sec * 1.3, 2);    // 每秒灌多少：一開始慢，越按越快
+          acc += rate * dt;
+          let n = Math.min(Math.floor(acc), G.essFree);
+          if (n > 0) {
+            acc -= n; G.essFree -= n; pending[k] += n;
+            const st = G.stat[k];
+            st.into += n;
+            while (st.into >= st.need) { st.into -= st.need; st.plus++; st.need = Math.round(st.need * 1.2); celebrate(k); }
+            draw();
+          }
+          if (G.essFree < 1) { stop(); toast('精元值用完了', ''); return; }
+          p.raf = requestAnimationFrame(step);
+        };
+        p.raf = requestAnimationFrame(step);
+      };
+      btn.onpointerup = btn.onpointercancel = btn.onlostpointercapture = stop;
+    }
+    const leave = () => KEYS.forEach(k => { if (pressing[k]) { cancelAnimationFrame(pressing[k].raf); clearInterval(pressing[k].iv); pressing[k] = null; } flush(k); });
+    cleanup = leave;
+    window.addEventListener('pagehide', leave, { once: true });
+    draw();
+  });
+}
+
 // ── 教室 ──────────────────────────────────────────────────
 /** 規則說明：學生只看玩法；老師、註冊組另外看得到數值公式 */
 function rulesHTML(s, staff, room) {
@@ -514,7 +682,7 @@ function rulesHTML(s, staff, room) {
       <li>點卡牌 → 回答四選一題目，答對才發動。</li>
       <li><b>雙方同時作答</b>：每回合只能出 <b>1 張攻擊牌</b>，防禦、技能牌不限。</li>
       <li>卡牌星級越高，題目越難、效果越強。</li>
-      <li>你的血量、攻擊、防禦等級來自段考成績（Lv.1～Lv.10）。</li>
+      <li>多答題、多對戰就能升級、累積精元值，到「💪 我的能力」把點數加在血量、攻擊、防禦上，越努力越強。</li>
       <li>每回合 <b>${s.turnSeconds || 120} 秒</b>。一方先按「回合結束」，另一方最多只剩 <b>${s.lastCallSeconds || 60} 秒</b>；時間到還沒按，沒答的牌就作廢。</li>
       <li>作答時只看得到自己答對或答錯：答過的牌移到最前面，答對發亮、答錯變灰。</li>
       <li>雙方都結束（或時間到）才一起結算：先套用這回合答對的防禦，再同時計算攻擊。雙方同時倒下時，剩餘血量比例高的贏。</li>

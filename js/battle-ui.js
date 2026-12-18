@@ -223,6 +223,7 @@ export function showResult(layer, o) {
       <div class="r-title">${o.title}</div>
       <div class="r-sub">${esc(o.sub)}</div>
       <div class="r-stats">${o.stats.map(([n, l]) => `<div><b>${n}</b><span>${l}</span></div>`).join('')}</div>
+      ${o.gain ? `<div class="r-gain"><span>⭐ 經驗值 <b>+${o.gain.exp}</b></span><span>💠 精元值 <b>+${o.gain.ess}</b></span></div>` : ''}
       <button class="btn review-btn" data-r="review">📖 查看本場題目與答案</button>
       <div class="r-btns">${o.onAgain ? `<button class="btn primary" data-r="again">${o.againLabel || '再戰一場'}</button>` : ''}<button class="btn ghost" data-r="back">返回教室</button></div>
     </div>`;

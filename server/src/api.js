@@ -13,7 +13,7 @@ import { verifyGoogleToken } from './auth.js';
 import { Store, ConflictError } from './db.js';
 import { currentUser, createSession, dropSession, forgetSessions, meOf, maskName } from './session.js';
 import { hashPassword, checkPassword, codeMaker, passwordProblem, safeEqual, cleanPassRecord } from './crypto.js';
-import { DEFAULT_SETTINGS, NUM_SETTINGS, DEFAULT_SUBJECTS, statsOf, levelsOf, averagesOf, scoresOf, formulaText, mergeSettings, cleanSubjectList, normSubject } from './formula.js';
+import { DEFAULT_SETTINGS, NUM_SETTINGS, DEFAULT_SUBJECTS, statsOf, levelsOf, averagesOf, scoresOf, formulaText, mergeSettings, cleanSubjectList, normSubject, growthOf, bonusOf, STAT_KEYS } from './formula.js';
 
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = msg => { throw new HttpError(400, msg); };
@@ -241,7 +241,7 @@ async function createStaffAccount(store, env, { schoolId, role, username, name, 
 
 // ── 需要登入的功能 ─────────────────────────────────────────────
 async function route(method, [a, b, c, d], q, body, me, env, store, token, url) {
-  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass', 'teachers', 'images', 'missing', 'copy']);
+  const LIT = new Set(['enter', 'questions', 'logs', 'export', 'ai', 'password', 'nickname', 'google', 'reset', 'codes', 'logout', 'registrars', 'defaults', 'formula', 'initpass', 'teachers', 'images', 'missing', 'copy', 'alloc', 'infuse']);
   const M = method + ' ' + [a, b, c, d].filter(x => x !== undefined && x !== '').map((x, i) => i === 0 || LIT.has(x) ? x : ':').join('/');
   const sid = me.schoolId;
   switch (M) {
@@ -250,9 +250,29 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       if (me.role === 'super') return { me };
       const settings = await settingsOf(store, sid);
       if (me.role !== 'student') return { me, settings, formulas: formulaText(settings) };
-      const [grade, stats] = await Promise.all([store.get(`grades/${skOf(sid, me.studentNo)}`), store.get(`studentStats/${skOf(sid, me.studentNo)}`)]);
+      const [grade, stats, growth] = await Promise.all([store.get(`grades/${skOf(sid, me.studentNo)}`), store.get(`studentStats/${skOf(sid, me.studentNo)}`), myGrowth(store, me)]);
       // 學生只看得到等級，看不到原始分數和內部數值
-      return { me, settings: publicSettings(settings), levels: grade ? { ...levelsOf(grade, settings), exam: grade.exam || '' } : null, stats: statsForStudent(stats) };
+      return { me, settings: publicSettings(settings), levels: grade ? levelsOf(grade, settings, bonusOf(growth)) : null, stats: statsForStudent(stats), growth: growthForStudent(growthOf(growth)) };
+    }
+    // ── 學生：用升級得到的能力點數（每次 1～50 點）──
+    case 'POST me/alloc': {
+      studentOnly(me);
+      const k = statKey(body.stat), n = Math.floor(Number(body.n) || 1);
+      if (n < 1 || n > 50) bad('點數不正確');
+      const g = growthOf(await myGrowth(store, me));
+      if (g.pointsFree < n) bad('能力點數不夠');
+      if (!(await store.growthSpend(skOf(sid, me.studentNo), 'alloc' + k, n, g.pointsTotal))) bad('能力點數不夠');
+      return growthReply(store, me);
+    }
+    // ── 學生：把精元值灌進某項能力（灌進去就不能退回）──
+    case 'POST me/infuse': {
+      studentOnly(me);
+      const k = statKey(body.stat), n = Math.floor(Number(body.amount) || 0);
+      if (n < 1 || n > 1_000_000) bad('精元值不正確');
+      const g = growthOf(await myGrowth(store, me));
+      if (g.essFree < n) bad('精元值不夠');
+      if (!(await store.growthSpend(skOf(sid, me.studentNo), 'ess' + k, n))) bad('精元值不夠');
+      return growthReply(store, me);
     }
     case 'POST auth/logout': { await dropSession(store, token); return { ok: true }; }
     case 'POST me/password': {
@@ -732,7 +752,7 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
       const out = { format: 'xueba-school-backup', version: 2, schoolId: sid, exportedAt: Date.now() };
       out.settings = await store.get(`settings/${sid}`) || {};
       out.accounts = (await store.query('accounts', [['schoolId', '==', sid]], 20000)).map(accountOut);
-      for (const col of ['grades', 'banks', 'bankSecrets', 'rooms', 'studentStats']) {
+      for (const col of ['grades', 'banks', 'bankSecrets', 'rooms', 'studentStats', 'growth']) {
         out[col] = Object.fromEntries((await store.query(col, [['schoolId', '==', sid]], 20000)).map(({ id, ...x }) => [id, x]));
       }
       if (q.get('battles')) out.battles = Object.fromEntries((await store.query('battles', [['endedAt', '>=', Date.now() - 365 * DAY], ['schoolId', '==', sid]], 20000)).map(({ id, ...x }) => [id, x]));
@@ -740,6 +760,25 @@ async function route(method, [a, b, c, d], q, body, me, env, store, token, url) 
     }
   }
   throw new HttpError(404, '找不到這個功能');
+}
+
+/** 學生自己的成長資料（同校才算） */
+async function myGrowth(store, me) {
+  const d = await store.get(`growth/${skOf(me.schoolId, me.studentNo)}`);
+  return d && d.schoolId === me.schoolId ? d : null;
+}
+const statKey = v => { const k = String(v || ''); if (!STAT_KEYS.includes(k)) bad('不正確的能力'); return k[0].toUpperCase() + k.slice(1); };
+/** 加點／灌精元之後：回傳新的成長資料和三項能力等級 */
+async function growthReply(store, me) {
+  const [growth, grade, settings] = await Promise.all([myGrowth(store, me), store.get(`grades/${skOf(me.schoolId, me.studentNo)}`), settingsOf(store, me.schoolId)]);
+  return { ok: true, growth: growthForStudent(growthOf(growth)), levels: grade ? levelsOf(grade, settings, bonusOf(growth)) : null };
+}
+/** 學生看得到的成長資料：等級、經驗條、點數、精元值；不含任何能力的實際數值與公式 */
+function growthForStudent(g) {
+  return {
+    level: g.level, expInto: g.expInto, expNeed: g.expNeed, pointsFree: g.pointsFree, essFree: g.essFree,
+    stat: Object.fromEntries(STAT_KEYS.map(k => [k, { plus: g.stat[k].plus, into: g.stat[k].into, need: g.stat[k].need }])),
+  };
 }
 
 /** 學生自己的戰績（只有次數與正確率，沒有內部數值） */

@@ -27,12 +27,16 @@ export const formulas = () => formulaCache;
 export async function saveSettings(s) { const r = await api('PUT', 'settings', s); settingsCache = r.settings; formulaCache = r.formulas; return settingsCache; }
 export const defaultSettings = async () => (await api('GET', 'settings/defaults')).settings;
 
-/** 學生首頁：{ levels:{atkLv,defLv,hpLv,exam}, record:{answered, ok, wrong, battles, wins} } */
+/** 學生：用升級得到的能力點數、把精元值灌進能力（回傳 { growth, levels }） */
+export const allocPoint = (stat, n = 1) => api('POST', 'me/alloc', { stat, n });
+export const infuse = (stat, amount) => api('POST', 'me/infuse', { stat, amount });
+
+/** 學生首頁：{ levels:{atkLv,defLv,hpLv}, growth, record:{answered, ok, wrong, battles, wins} } */
 export async function studentHome() {
   const r = await me();
   settingsCache = r.settings;
   const s = r.stats || {};
-  return { me: r.me, levels: r.levels, record: { answered: s.answered || 0, ok: s.correct || 0, wrong: (s.answered || 0) - (s.correct || 0), battles: s.battles || 0, wins: s.wins || 0 } };
+  return { me: r.me, levels: r.levels, growth: r.growth || null, record: { answered: s.answered || 0, ok: s.correct || 0, wrong: (s.answered || 0) - (s.correct || 0), battles: s.battles || 0, wins: s.wins || 0 } };
 }
 
 // ── 教室 ──

@@ -5,7 +5,7 @@
 // 血量、攻擊力、防禦力、傷害的實際數字也只在這裡計算，學生的畫面只拿到等級與血量百分比。
 // ─────────────────────────────────────────────────────────────
 
-import { DEFAULT_SETTINGS, statsOf, levelsOf, mergeSettings } from './formula.js';
+import { DEFAULT_SETTINGS, statsOf, levelsOf, mergeSettings, totalAvg, expGain } from './formula.js';
 export { DEFAULT_SETTINGS, statsOf };
 
 const STAR_W = { 1: 30, 2: 27, 3: 21, 4: 14, 5: 8 };
@@ -44,8 +44,9 @@ function weighted(pairs, rng) {
 
 /**
  * 建立新對戰
- * @param {object} o { players:[{uid,studentNo,name,className,grade,mastery}], bank:{questions}, settings, now, rng }
+ * @param {object} o { players:[{uid,studentNo,name,className,grade,mastery,bonus}], bank:{questions}, settings, now, rng }
  *   mastery：這位學生各題的熟練等級 { 題目編號: 1～5 }（可省略）
+ *   bonus：學生加的能力點數 { atk, def, hp }（可省略；電腦對手和學生本人一樣）
  */
 export function createGame({ players, bank, settings, now, rng = Math.random }) {
   // 學校設定 + 教室自訂科目（battle.js 已合併好）；數字設定缺的用預設值
@@ -58,14 +59,14 @@ export function createGame({ players, bank, settings, now, rng = Math.random }) 
     seq: 0, cardSeq: 0, usedQ: [], history: [], log: [],
     starsAvail: [...new Set(qs.map(q => q.star))].sort(),
     P: players.map(p => {
-      const st = statsOf(p.grade, S), lv = levelsOf(p.grade, S);
+      const st = statsOf(p.grade, S, p.bonus), lv = levelsOf(p.grade, S, p.bonus);
       return {
         uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className || '', ai: !!p.ai,
         hp: st.hp, maxHp: st.hp, atk: st.atk, def: st.def, ...lv,
         hand: [], handLimit: S.handSize, defStar: 0,
         played: [], attackUsed: false, done: false,   // 這回合答過的牌（結算前只有自己看得到）、是否已按回合結束
         next: { handDelta: 0, heal: 0, atkBuff: 0 }, cur: { atkBuff: 0 },
-        answered: 0, correct: 0, dmgDealt: 0,
+        answered: 0, correct: 0, dmgDealt: 0, hpTaken: 0, avgAll: totalAvg(p.grade),   // hpTaken：實際打掉對手的血量（不超過對手剩下的血）
         mw: p.ai ? {} : cleanMastery(p.mastery, qs),
       };
     }),
@@ -222,6 +223,7 @@ function resolveRound(g, qmap, reason, now, rng = Math.random) {
     if (a) {
       const raw = Math.round(p.atk * (1 + p.cur.atkBuff)) * a.star, block = o.def * o.defStar;
       const dmg = Math.max(0, raw - block);
+      p.hpTaken += Math.min(dmg, Math.max(0, o.hp));   // 雙方同時結算，o.hp 還是這回合開始時的血量
       left[1 - pi] -= dmg; p.dmgDealt += dmg;
       // 畫面只拿到「打中的程度」，不拿到傷害數字
       const hit = dmg <= 0 ? 'blocked' : dmg >= o.maxHp * 0.2 ? 'crit' : 'hit';
@@ -307,6 +309,19 @@ export function publicCard(c, qmap) {
 /** 題目的圖（圖的編號；畫面用 /api/img/編號 顯示） */
 const figOf = q => ({ ...(q.img ? { img: q.img } : {}), ...(Array.isArray(q.optImg) ? { optImg: q.optImg } : {}) });
 
+/**
+ * 這場的收穫（對戰結束時算）：
+ *   exp：經驗值 = 打掉對手的血量 ÷ 10 × 倍率（對戰電腦倍率 = 1）
+ *   ess：精元值 = 這場答對題目的星數加總
+ */
+export function gainOf(g, pi) {
+  const p = g.P[pi], o = g.P[1 - pi];
+  if (!p || p.ai) return { exp: 0, ess: 0 };
+  const exp = expGain(p.hpTaken || 0, p.avgAll, o && !o.ai ? o.avgAll : null);
+  const ess = g.history.filter(h => h.pi === pi && h.correct).reduce((a, h) => a + (Number(h.star) || 0), 0);
+  return { exp, ess };
+}
+
 /** 某位玩家看到的畫面狀態（對手手牌只給張數；血量只給百分比、攻防只給等級） */
 export function viewFor(g, qmap, pi, now) {
   return {
@@ -314,6 +329,7 @@ export function viewFor(g, qmap, pi, now) {
     deadline: g.deadline, revealUntil: g.revealUntil, serverNow: now,
     turnSeconds: g.S.turnSeconds, lastCallSeconds: g.S.lastCallSeconds, over: g.over, winner: g.winner, endReason: g.endReason,
     log: g.log.slice(-8),
+    gain: g.over ? gainOf(g, pi) : undefined,   // 只給自己的收穫
     P: g.P.map((p, i) => ({
       name: p.display, photo: p.photo || '', ai: !!p.ai,   // 不給班級、學號（個資）
       hpPct: p.hp <= 0 ? 0 : Math.max(1, Math.round(p.hp / p.maxHp * 1000) / 10),
@@ -338,7 +354,8 @@ export function exportRecord(g, qmap, meta) {
     players: g.P.map((p, i) => ({
       uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display, className: p.className, ai: !!p.ai,
       result: g.winner < 0 ? 'none' : i === g.winner ? 'win' : 'lose',
-      answered: p.answered, correct: p.correct, dmgDealt: p.dmgDealt, hpLeft: p.hp, maxHp: p.maxHp,
+      answered: p.answered, correct: p.correct, dmgDealt: p.dmgDealt, hpTaken: p.hpTaken || 0, hpLeft: p.hp, maxHp: p.maxHp,
+      gain: gainOf(g, i),
     })),
     answers: g.history.filter(h => !g.P[h.pi].ai).map(h => {
       const q = qmap.get(h.qid) || {};

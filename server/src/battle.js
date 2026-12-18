@@ -10,7 +10,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as E from './engine.js';
 import { Store } from './db.js';
-import { mergeSettings } from './formula.js';
+import { mergeSettings, bonusOf } from './formula.js';
 
 export const masteryKey = (schoolId, studentNo, bankId) => `${schoolId}|${studentNo}|${bankId}`;
 const SAFETY_ALARM_MS = 30 * 60_000;   // 每 30 分鐘檢查一次是否有人離線不回來
@@ -56,10 +56,11 @@ export class BattleRoom extends DurableObject {
     const ids = fresh || room.bankIds || [];
     if (fresh) room = { ...room, bankIds: ids, name: roomDoc.name || room.name };
     const mastKeys = players.flatMap(p => ids.map(id => masteryKey(room.schoolId, p.studentNo, id)));
-    const [settings, banks, mast, ...grades] = await Promise.all([
+    const [settings, banks, mast, growth, ...grades] = await Promise.all([
       store.get(`settings/${room.schoolId}`),
       store.getMany('bankSecrets', ids),
       store.getMany('mastery', mastKeys),   // 每位學生在這些題庫的熟練度（答對的題目少出、答錯的多出）
+      store.getMany('growth', players.map(p => `${room.schoolId}|${p.studentNo}`)),   // 學生加的能力點數
       ...players.map(p => store.get(`grades/${room.schoolId}|${p.studentNo}`)),
     ]);
     // 多個題庫合在一起出題（題目編號前面加上題庫編號，避免重複）
@@ -73,7 +74,10 @@ export class BattleRoom extends DurableObject {
     while (questions.length > 2500) questions.splice(Math.floor(Math.random() * questions.length), 1);
     grades.forEach((gr, i) => { if (!gr) throw new Error(`找不到 ${players[i].display || players[i].name} 的成績`); });
     const now = Date.now();
-    if (ai) { players = [players[0], { uid: 'ai', studentNo: 'AI', name: '電腦對手', display: '電腦對手', className: '', photo: '', ai: true }]; grades.push(grades[0]); }
+    const bonusOfPlayer = p => { const d = growth.get(`${room.schoolId}|${p.studentNo}`); return d && d.schoolId === room.schoolId ? bonusOf(d) : null; };
+    const bonuses = players.map(bonusOfPlayer);
+    // 電腦對手的數值（含能力點數）和學生本人一樣
+    if (ai) { players = [players[0], { uid: 'ai', studentNo: 'AI', name: '電腦對手', display: '電腦對手', className: '', photo: '', ai: true }]; grades.push(grades[0]); bonuses.push(bonuses[0]); }
     this.qmap = new Map(questions.map(q => [q.id, q]));
     // 熟練度：資料庫存「題庫內的題目編號」，這場對戰用「題庫編號:題目編號」
     const mastOf = p => {
@@ -87,7 +91,7 @@ export class BattleRoom extends DurableObject {
     const mastery = players.map(p => p.ai ? {} : mastOf(p));
     this.meta = { battleId, room, mode: ai ? 'ai' : 'online', players: players.map(p => ({ uid: p.uid, studentNo: p.studentNo, name: p.name, display: p.display || p.name, photo: p.photo || '', className: p.className, ai: !!p.ai })) };
     this.g = E.createGame({
-      players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i], mastery: mastery[i] })),
+      players: players.map((p, i) => ({ ...this.meta.players[i], grade: grades[i], mastery: mastery[i], bonus: bonuses[i] })),
       bank: { questions }, settings: roomSettings(settings, roomDoc, room), now,   // 學校設定 + 教室自訂科目、答題時間
     });
     this.g.aiIndex = ai ? 1 : -1;

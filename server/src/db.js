@@ -11,7 +11,7 @@
 // 資料表第一次執行時自動建立，不需要在主控台執行任何 SQL。
 // ─────────────────────────────────────────────────────────────
 const SCHEMA_VERSION = 4;
-export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'library', 'librarySecrets', 'images', 'rooms', 'battles', 'studentStats', 'mastery', 'logs'];
+export const COLS = ['settings', 'schools', 'accounts', 'logins', 'emails', 'sessions', 'grades', 'banks', 'bankSecrets', 'library', 'librarySecrets', 'images', 'rooms', 'battles', 'studentStats', 'mastery', 'growth', 'logs'];
 const INDEXES = [
   ['accounts', 'schoolId'], ['accounts', 'classKey'],
   ['rooms', 'ownerId'], ['rooms', 'schoolId'], ['rooms', 'name'], ['banks', 'schoolId'], ['library', 'srcBankId'],
@@ -180,10 +180,32 @@ export class Store {
         inc[`star${s}Answered`] = m.length; inc[`star${s}Correct`] = m.filter(a => a.correct).length;
       }
       inc.timeMs = mine.reduce((a, x) => a + (x.timeMs || 0), 0);
+      // 個人等級的經驗值、精元值（累加，同一批寫入）
+      const gain = p.gain || {};
+      if (gain.exp || gain.ess) stmts.push(this.incStmt(`growth/${sk}`, { exp: gain.exp || 0, essTotal: gain.ess || 0 }, { schoolId: record.schoolId, studentNo: p.studentNo, updatedAt: record.endedAt || Date.now() }));
       stmts.push(this.incStmt(`studentStats/${sk}`, inc, { schoolId: record.schoolId, studentNo: p.studentNo, name: p.name, className: p.className || '', classKey: `${record.schoolId}|${p.className || ''}`, lastBattleAt: record.endedAt || Date.now() }));
     }
     for (const m of mastery) stmts.push(this.setStmt(`mastery/${m.key}`, m.data));
     (await this.db.batch(stmts)).forEach(r => this.count(r));
+  }
+
+  /**
+   * 學生使用能力點數或灌精元值（一個 SQL 指令完成，餘額不夠就不會寫入，兩個請求同時送也不會多扣）
+   *   field：allocAtk/allocDef/allocHp 或 essAtk/essDef/essHp
+   *   alloc*：已經加的點數合計 + n 不能超過 maxPoints
+   *   ess*：累計得到的精元值 − 已經灌的合計 要 ≥ n
+   * 回傳 true＝成功
+   */
+  async growthSpend(id, field, n, maxPoints) {
+    await this.ready();
+    if (!/^(alloc|ess)(Atk|Def|Hp)$/.test(field) || !(n > 0)) throw new Error('不正確的能力');
+    const v = f => `coalesce(json_extract(data, '$.${f}'), 0)`;
+    const kind = field.startsWith('alloc') ? 'alloc' : 'ess';
+    const used = ['Atk', 'Def', 'Hp'].map(k => v(kind + k)).join(' + ');
+    const guard = kind === 'alloc' ? `${used} + ?3 <= ?4` : `${v('essTotal')} - (${used}) >= ?3`;
+    const args = [id, Date.now(), n]; if (kind === 'alloc') args.push(maxPoints);
+    const r = this.count(await this.db.prepare(`UPDATE docs SET data = json_set(json_set(data, '$.${field}', ${v(field)} + ?3), '$.updatedAt', ?2) WHERE col = 'growth' AND id = ?1 AND ${guard}`).bind(...args).run());
+    return (r.meta?.changes || 0) > 0;
   }
 
   /**
